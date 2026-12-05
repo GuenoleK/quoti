@@ -3087,6 +3087,9 @@ private fun AuthorIdentity(
 ) {
     val displayName = authorName.displayTextOrNull()
     val displayHandle = authorHandle.displayTextOrNull()
+    val showHandle =
+        displayHandle != null &&
+            !(displayName != null && displayName.startsWith("@") && displayName.equals(displayHandle, ignoreCase = true))
 
     Row(
         modifier = modifier,
@@ -3101,7 +3104,7 @@ private fun AuthorIdentity(
             )
             Spacer(modifier = Modifier.width(10.dp))
         }
-        if (displayName != null || displayHandle != null) {
+        if (displayName != null || showHandle) {
             Column(modifier = Modifier.weight(1f, fill = false)) {
                 displayName?.let { name ->
                     Text(
@@ -3112,9 +3115,9 @@ private fun AuthorIdentity(
                         color = contentColor,
                     )
                 }
-                displayHandle?.let { handle ->
+                if (showHandle) {
                     Text(
-                        text = handle,
+                        text = displayHandle,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodyMedium,
@@ -3180,9 +3183,11 @@ private fun RelatedPostBlock(
         val fallbackAuthor = stringResource(R.string.card_related_post_fallback)
         val relationshipLabel = stringResource(R.string.card_reply_relationship)
         val author =
-            listOfNotNull(relatedPost.authorName.displayTextOrNull(), relatedPost.authorHandle.displayTextOrNull())
-                .joinToString("  ")
-                .ifBlank { fallbackAuthor }
+            formatDistinctAuthorIdentity(
+                authorName = relatedPost.authorName,
+                authorHandle = relatedPost.authorHandle,
+                fallback = fallbackAuthor,
+            )
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -3249,7 +3254,21 @@ private fun RemoteAvatar(
     modifier: Modifier = Modifier,
 ) {
     val avatar by produceState<Bitmap?>(initialValue = null, avatarUrl) {
-        value = loadRemoteBitmap(avatarUrl)
+        val cacheKey = "avatar:$avatarUrl"
+        val cached = GalleryPreviewBitmapCache.get(cacheKey)
+        if (cached != null) {
+            value = cached
+        } else {
+            val loaded =
+                loadFirstRemoteBitmap(
+                    imageUrls = avatarFallbackUrls(avatarUrl),
+                    maxDimension = 256,
+                )
+            if (loaded != null) {
+                GalleryPreviewBitmapCache.put(cacheKey, loaded)
+            }
+            value = loaded
+        }
     }
 
     Box(
@@ -4239,7 +4258,7 @@ private fun <T> ExpressiveChoiceGroup(
                                     .height(48.dp)
                                     .animateWidth(
                                         interactionSource = interactionSource,
-                                        compressionLimit = ButtonDefaults.ButtonWithIconContentPadding,
+                                        compressionLimit = 24.dp,
                                     )
                                     .semantics { role = Role.RadioButton },
                         ) {
@@ -4459,11 +4478,13 @@ private suspend fun loadRemoteBitmap(
             val connection = URL(imageUrl).openConnection() as HttpURLConnection
             try {
                 connection.instanceFollowRedirects = true
-                connection.connectTimeout = 5_000
-                connection.readTimeout = 7_000
-                connection.setRequestProperty("User-Agent", "Quoti Android")
-                connection.setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                connection.setRequestProperty("Referer", "https://www.threads.com/")
+                connection.connectTimeout = 6_000
+                connection.readTimeout = 8_000
+                connection.setRequestProperty("User-Agent", "Quoti/0.1.3 (Android)")
+                connection.setRequestProperty("Accept", "image/webp,image/jpeg,image/png,image/*;q=0.8")
+                if (imageUrl.requiresThreadsReferer()) {
+                    connection.setRequestProperty("Referer", "https://www.threads.com/")
+                }
 
                 if (connection.responseCode !in 200..299) {
                     return@runCatching null
@@ -4480,6 +4501,43 @@ private suspend fun loadRemoteBitmap(
             }
         }.getOrNull()
     }
+
+private fun formatDistinctAuthorIdentity(
+    authorName: String?,
+    authorHandle: String?,
+    fallback: String,
+): String {
+    val name = authorName.displayTextOrNull()
+    val handle = authorHandle.displayTextOrNull()
+    return when {
+        name == null && handle == null -> fallback
+        name == null -> handle!!
+        handle == null -> name
+        name.removePrefix("@").equals(handle.removePrefix("@"), ignoreCase = true) -> handle
+        else -> "$name  $handle"
+    }
+}
+
+private fun String.requiresThreadsReferer(): Boolean {
+    val host = runCatching { URL(this).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
+    return "cdninstagram.com" in host || "fbcdn.net" in host || "threads." in host
+}
+
+private fun avatarFallbackUrls(avatarUrl: String): List<String> {
+    val normalized = avatarUrl.trim()
+    if (normalized.isEmpty()) return emptyList()
+
+    val pattern = Regex("""_(?:400x400|200x200|bigger|normal)(\.(?:jpg|jpeg|png|webp))""", RegexOption.IGNORE_CASE)
+    if (!normalized.contains("/profile_images/") || !pattern.containsMatchIn(normalized)) {
+        return listOf(normalized)
+    }
+
+    return listOf(
+        normalized,
+        pattern.replace(normalized, "_200x200$1"),
+        pattern.replace(normalized, "_normal$1"),
+    ).distinct()
+}
 
 private fun decodeSampledBitmap(
     bytes: ByteArray,

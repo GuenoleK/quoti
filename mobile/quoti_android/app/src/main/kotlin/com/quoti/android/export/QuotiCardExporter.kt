@@ -275,8 +275,8 @@ object QuotiCardExporter {
             }
         val avatarBitmaps =
             ExportAvatarBitmaps(
-                author = post.authorAvatarUrl?.let { url -> fetchRemoteBitmap(url) },
-                related = post.relatedPost?.authorAvatarUrl?.let { url -> fetchRemoteBitmap(url) },
+                author = post.authorAvatarUrl?.let { url -> fetchFirstRemoteBitmap(avatarFallbackUrls(url)) },
+                related = post.relatedPost?.authorAvatarUrl?.let { url -> fetchFirstRemoteBitmap(avatarFallbackUrls(url)) },
             )
 
         return try {
@@ -321,11 +321,13 @@ object QuotiCardExporter {
                 val connection = URL(imageUrl).openConnection() as HttpURLConnection
                 try {
                     connection.instanceFollowRedirects = true
-                    connection.connectTimeout = 5_000
-                    connection.readTimeout = 7_000
-                    connection.setRequestProperty("User-Agent", "Quoti Android")
-                    connection.setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-                    connection.setRequestProperty("Referer", "https://www.threads.com/")
+                    connection.connectTimeout = 6_000
+                    connection.readTimeout = 8_000
+                    connection.setRequestProperty("User-Agent", "Quoti/0.1.3 (Android)")
+                    connection.setRequestProperty("Accept", "image/webp,image/jpeg,image/png,image/*;q=0.8")
+                    if (imageUrl.requiresThreadsReferer()) {
+                        connection.setRequestProperty("Referer", "https://www.threads.com/")
+                    }
 
                     if (connection.responseCode !in 200..299) {
                         return@runCatching null
@@ -360,8 +362,8 @@ object QuotiCardExporter {
             )
         val avatarBitmaps =
             ExportAvatarBitmaps(
-                author = post.authorAvatarUrl?.let { url -> fetchRemoteBitmap(url) },
-                related = post.relatedPost?.authorAvatarUrl?.let { url -> fetchRemoteBitmap(url) },
+                author = post.authorAvatarUrl?.let { url -> fetchFirstRemoteBitmap(avatarFallbackUrls(url)) },
+                related = post.relatedPost?.authorAvatarUrl?.let { url -> fetchFirstRemoteBitmap(avatarFallbackUrls(url)) },
             )
 
         onProgress(2)
@@ -3418,10 +3420,40 @@ private fun textLayout(
 
 private fun String?.displayTextOrNull(): String? = this?.trim()?.takeIf { value -> value.isNotEmpty() }
 
-private fun RelatedPost.authorLabel(): String =
-    "$ReplyRelationshipLabel " + listOfNotNull(authorName.displayTextOrNull(), authorHandle.displayTextOrNull())
-        .joinToString("  ")
-        .ifBlank { "Original post" }
+private fun RelatedPost.authorLabel(): String {
+    val name = authorName.displayTextOrNull()
+    val handle = authorHandle.displayTextOrNull()
+    val identity =
+        when {
+            name == null && handle == null -> "Original post"
+            name == null -> handle!!
+            handle == null -> name
+            name.removePrefix("@").equals(handle.removePrefix("@"), ignoreCase = true) -> handle
+            else -> "$name  $handle"
+        }
+    return "$ReplyRelationshipLabel $identity"
+}
+
+private fun String.requiresThreadsReferer(): Boolean {
+    val host = runCatching { URL(this).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
+    return "cdninstagram.com" in host || "fbcdn.net" in host || "threads." in host
+}
+
+private fun avatarFallbackUrls(avatarUrl: String): List<String> {
+    val normalized = avatarUrl.trim()
+    if (normalized.isEmpty()) return emptyList()
+
+    val pattern = Regex("""_(?:400x400|200x200|bigger|normal)(\.(?:jpg|jpeg|png|webp))""", RegexOption.IGNORE_CASE)
+    if (!normalized.contains("/profile_images/") || !pattern.containsMatchIn(normalized)) {
+        return listOf(normalized)
+    }
+
+    return listOf(
+        normalized,
+        pattern.replace(normalized, "_200x200$1"),
+        pattern.replace(normalized, "_normal$1"),
+    ).distinct()
+}
 
 private fun List<PostMedia>.exportMediaSources(): List<ExportMediaSource> = mapNotNull(PostMedia::exportSource)
 

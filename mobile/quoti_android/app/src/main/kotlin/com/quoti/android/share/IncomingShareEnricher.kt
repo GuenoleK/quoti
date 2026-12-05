@@ -8,7 +8,10 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -676,19 +679,19 @@ class XPostEnrichmentAdapter {
             }.getOrNull()
         }
 
-    private fun fetchPost(
+    private suspend fun fetchPost(
         sourceUrl: String,
         includeRelatedPost: Boolean,
         visibleText: String? = null,
     ): XPostEnrichment? {
         val statusId = sourceUrl.statusId()
         if (statusId != null) {
-            fetchSyndicationPost(
+            fetchFastApiPost(
                 statusId = statusId,
                 includeRelatedPost = includeRelatedPost,
                 visibleText = visibleText,
-            )?.let { syndicationPost ->
-                return syndicationPost
+            )?.let { fastPost ->
+                return fastPost
             }
         }
 
@@ -748,6 +751,78 @@ class XPostEnrichmentAdapter {
         )
     }
 
+    private suspend fun fetchFastApiPost(
+        statusId: String,
+        includeRelatedPost: Boolean,
+        visibleText: String?,
+    ): XPostEnrichment? =
+        coroutineScope {
+            val fxDeferred =
+                async(Dispatchers.IO) {
+                    fetchFxTwitterPost(
+                        statusId = statusId,
+                        includeRelatedPost = includeRelatedPost,
+                    )
+                }
+            val syndicationDeferred =
+                async(Dispatchers.IO) {
+                    fetchSyndicationPost(
+                        statusId = statusId,
+                        includeRelatedPost = includeRelatedPost,
+                        visibleText = visibleText,
+                    )
+                }
+
+            val fxResult = fxDeferred.await()
+            val fxPost = fxResult?.enrichment
+
+            if (fxPost != null) {
+                val needsParentReply =
+                    includeRelatedPost &&
+                        fxPost.relatedPost == null &&
+                        !fxResult.replyingToStatusId.isNullOrBlank()
+
+                if (!needsParentReply) {
+                    syndicationDeferred.cancel()
+                    return@coroutineScope fxPost.withResolvedVisibleText(visibleText)
+                }
+
+                val syndicationPost = syndicationDeferred.await()
+                val merged = mergeXPostEnrichments(primary = fxPost, fallback = syndicationPost)
+                if (merged.relatedPost != null) {
+                    return@coroutineScope merged.withResolvedVisibleText(visibleText)
+                }
+
+                val parentPost =
+                    fxResult.replyingToStatusId
+                        ?.let { parentId ->
+                            fetchFxTwitterPost(
+                                statusId = parentId,
+                                includeRelatedPost = false,
+                            )?.enrichment?.toRelatedPost()
+                        }
+
+                return@coroutineScope merged
+                    .copy(relatedPost = parentPost)
+                    .withResolvedVisibleText(visibleText)
+            }
+
+            syndicationDeferred.await()?.withResolvedVisibleText(visibleText)
+        }
+
+    private fun fetchFxTwitterPost(
+        statusId: String,
+        includeRelatedPost: Boolean,
+    ): XFxTwitterParsedTweet? {
+        val endpoint = "https://api.fxtwitter.com/status/$statusId"
+        val body = runCatching { fetchText(endpoint, acceptJson = true) }.getOrNull() ?: return null
+        return XFxTwitterTweetParser.parse(
+            jsonText = body,
+            requestedStatusId = statusId,
+            includeRelatedPost = includeRelatedPost,
+        )
+    }
+
     private fun fetchSyndicationPost(
         statusId: String,
         includeRelatedPost: Boolean,
@@ -755,37 +830,47 @@ class XPostEnrichmentAdapter {
     ): XPostEnrichment? {
         val token = syndicationTokenForStatusId(statusId)
         val endpoint = "https://cdn.syndication.twimg.com/tweet-result?id=$statusId&lang=en&token=$token"
-        val body = runCatching { fetchText(endpoint) }.getOrNull() ?: return null
+        val body = runCatching { fetchText(endpoint, acceptJson = true) }.getOrNull() ?: return null
         val parsed =
             XSyndicationTweetParser.parse(
                 jsonText = body,
                 requestedStatusId = statusId,
                 includeRelatedPost = includeRelatedPost,
             ) ?: return null
+        return parsed.withResolvedVisibleText(visibleText)
+    }
+
+    private fun XPostEnrichment.withResolvedVisibleText(visibleText: String?): XPostEnrichment {
         val resolvedContent =
             selectTweetText(
                 oEmbedContent = null,
-                pageContent = parsed.content,
+                pageContent = content,
                 visibleText = visibleText,
-            ) ?: parsed.content
+            ) ?: content
 
-        return parsed.copy(content = resolvedContent)
+        return copy(content = resolvedContent)
     }
 
     private fun fetchOEmbed(sourceUrl: String): JSONObject? {
         val encodedUrl = URLEncoder.encode(sourceUrl, StandardCharsets.UTF_8.name())
         val endpoint = "https://publish.twitter.com/oembed?omit_script=true&dnt=true&url=$encodedUrl"
-        val body = fetchText(endpoint) ?: return null
+        val body = fetchText(endpoint, acceptJson = true) ?: return null
         return JSONObject(body)
     }
 
-    private fun fetchText(url: String): String? {
+    private fun fetchText(
+        url: String,
+        acceptJson: Boolean = false,
+    ): String? {
         val connection = URL(url).openConnection() as HttpURLConnection
         return try {
             connection.instanceFollowRedirects = true
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 7_000
-            connection.setRequestProperty("User-Agent", "Quoti Android")
+            connection.connectTimeout = 4_000
+            connection.readTimeout = 6_000
+            connection.setRequestProperty("User-Agent", "Quoti/0.1.3 (Android)")
+            if (acceptJson) {
+                connection.setRequestProperty("Accept", "application/json")
+            }
 
             if (connection.responseCode !in 200..299) {
                 return null
@@ -855,6 +940,266 @@ internal fun syndicationTokenForStatusId(statusId: String): String {
         .toString()
         .replace(Regex("(0+|\\.)"), "")
         .ifEmpty { "1" }
+}
+
+internal data class XFxTwitterParsedTweet(
+    val enrichment: XPostEnrichment,
+    val replyingToStatusId: String? = null,
+)
+
+internal fun mergeXPostEnrichments(
+    primary: XPostEnrichment,
+    fallback: XPostEnrichment?,
+): XPostEnrichment {
+    if (fallback == null) {
+        return primary
+    }
+
+    val mergedRelatedPost =
+        when {
+            primary.relatedPost == null -> fallback.relatedPost
+            fallback.relatedPost == null -> primary.relatedPost
+            else ->
+                primary.relatedPost.copy(
+                    authorName = primary.relatedPost.authorName ?: fallback.relatedPost.authorName,
+                    authorHandle = primary.relatedPost.authorHandle ?: fallback.relatedPost.authorHandle,
+                    authorAvatarUrl = primary.relatedPost.authorAvatarUrl ?: fallback.relatedPost.authorAvatarUrl,
+                    content = pickMoreCompleteTweetText(primary.relatedPost.content, fallback.relatedPost.content).orEmpty(),
+                    media = primary.relatedPost.media.ifEmpty { fallback.relatedPost.media },
+                    sourceUrl = primary.relatedPost.sourceUrl ?: fallback.relatedPost.sourceUrl,
+                )
+        }
+
+    return primary.copy(
+        canonicalUrl = primary.canonicalUrl ?: fallback.canonicalUrl,
+        authorName = primary.authorName ?: fallback.authorName,
+        authorHandle = primary.authorHandle ?: fallback.authorHandle,
+        authorAvatarUrl = primary.authorAvatarUrl ?: fallback.authorAvatarUrl,
+        content = pickMoreCompleteTweetText(primary.content, fallback.content),
+        media = primary.media.ifEmpty { fallback.media },
+        relatedPost = mergedRelatedPost,
+        publishedAt = primary.publishedAt ?: fallback.publishedAt,
+    )
+}
+
+private fun pickMoreCompleteTweetText(
+    primary: String?,
+    fallback: String?,
+): String? {
+    val primaryText = primary?.trim()?.takeIf { it.isNotEmpty() }
+    val fallbackText = fallback?.trim()?.takeIf { it.isNotEmpty() }
+
+    if (primaryText == null) return fallbackText
+    if (fallbackText == null) return primaryText
+
+    return if (fallbackText.length > primaryText.length) fallbackText else primaryText
+}
+
+internal object XFxTwitterTweetParser {
+    fun parse(
+        jsonText: String,
+        requestedStatusId: String? = null,
+        includeRelatedPost: Boolean = true,
+    ): XFxTwitterParsedTweet? {
+        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        val code = root.optInt("code", 200)
+        if (code !in 200..299) {
+            return null
+        }
+        val tweet = root.optJSONObject("tweet") ?: return null
+        return parseTweetObject(
+            tweet = tweet,
+            requestedStatusId = requestedStatusId,
+            includeRelatedPost = includeRelatedPost,
+        )
+    }
+
+    private fun parseTweetObject(
+        tweet: JSONObject,
+        requestedStatusId: String? = null,
+        includeRelatedPost: Boolean = false,
+    ): XFxTwitterParsedTweet? {
+        val idStr = tweet.optString("id").displayTextOrNull()
+        if (requestedStatusId != null && idStr != null && idStr != requestedStatusId) {
+            return null
+        }
+
+        val author = tweet.optJSONObject("author")
+        val screenName = author?.optString("screen_name")?.displayTextOrNull()
+        val authorHandle = screenName?.let { handle -> "@$handle" }
+        val authorName = author?.optString("name")?.displayTextOrNull()
+        val authorAvatarUrl =
+            author
+                ?.optString("avatar_url")
+                ?.displayTextOrNull()
+                ?.normalizedProfileImageUrl()
+        val canonicalUrl =
+            tweet.optString("url").displayTextOrNull()
+                ?: if (screenName != null && idStr != null) {
+                    "https://x.com/$screenName/status/$idStr"
+                } else {
+                    null
+                }
+        val createdTimestamp = tweet.optLong("created_timestamp", 0L)
+        val publishedAt =
+            if (createdTimestamp > 0L) {
+                runCatching { Instant.ofEpochSecond(createdTimestamp).toString() }.getOrNull()
+            } else {
+                null
+            } ?: tweet.optString("created_at").displayTextOrNull()
+        val content = extractTweetText(tweet)
+        val media = extractTweetMedia(tweet.optJSONObject("media"))
+        val relatedPost =
+            if (includeRelatedPost) {
+                tweet
+                    .optJSONObject("quote")
+                    ?.let { quote ->
+                        parseTweetObject(
+                            tweet = quote,
+                            requestedStatusId = null,
+                            includeRelatedPost = false,
+                        )
+                    }
+                    ?.enrichment
+                    ?.toRelatedPost()
+            } else {
+                null
+            }
+
+        if (content.isNullOrBlank() && media.isEmpty() && relatedPost == null) {
+            return null
+        }
+
+        val replyingToStatusId = tweet.optString("replying_to_status").displayTextOrNull()
+        return XFxTwitterParsedTweet(
+            enrichment =
+                XPostEnrichment(
+                    canonicalUrl = canonicalUrl,
+                    authorName = authorName,
+                    authorHandle = authorHandle,
+                    authorAvatarUrl = authorAvatarUrl,
+                    content = content,
+                    media = media,
+                    relatedPost = relatedPost,
+                    publishedAt = publishedAt,
+                ),
+            replyingToStatusId = replyingToStatusId,
+        )
+    }
+
+    private fun extractTweetText(tweet: JSONObject): String? {
+        var text = tweet.optString("text").displayTextOrNull() ?: return null
+        val replyingTo = tweet.optString("replying_to").displayTextOrNull()
+        val displayRange = tweet.optJSONObject("raw_text")?.optJSONArray("display_text_range")
+        val rangeStart = displayRange?.optInt(0, 0) ?: 0
+
+        if (replyingTo != null && rangeStart > 0) {
+            val stripped =
+                text.replace(
+                    Regex("""^(?:@[A-Za-z0-9_]{1,15}\s+)+"""),
+                    "",
+                )
+            if (stripped.isNotBlank()) {
+                text = stripped
+            }
+        }
+
+        return text.cleanTweetText()
+    }
+
+    private fun extractTweetMedia(mediaObject: JSONObject?): List<PostMedia> {
+        if (mediaObject == null) {
+            return emptyList()
+        }
+
+        val allItems = mediaObject.optJSONArray("all")
+        if (allItems != null && allItems.length() > 0) {
+            val parsed =
+                buildList {
+                    for (index in 0 until allItems.length()) {
+                        val item = allItems.optJSONObject(index) ?: continue
+                        parseMediaItem(item)?.let(::add)
+                    }
+                }.take(4)
+            if (parsed.isNotEmpty()) {
+                return parsed
+            }
+        }
+
+        val fallback = mutableListOf<PostMedia>()
+        mediaObject.optJSONArray("videos")?.let { videos ->
+            for (index in 0 until videos.length()) {
+                val item = videos.optJSONObject(index) ?: continue
+                parseVideoItem(item)?.let(fallback::add)
+            }
+        }
+        mediaObject.optJSONArray("photos")?.let { photos ->
+            for (index in 0 until photos.length()) {
+                val item = photos.optJSONObject(index) ?: continue
+                parsePhotoItem(item)?.let(fallback::add)
+            }
+        }
+
+        return fallback.take(4)
+    }
+
+    private fun parseMediaItem(item: JSONObject): PostMedia? {
+        return when (item.optString("type").lowercase()) {
+            "video", "gif", "animated_gif" -> parseVideoItem(item)
+            "photo", "image" -> parsePhotoItem(item)
+            else -> if (item.optJSONArray("formats") != null) parseVideoItem(item) else parsePhotoItem(item)
+        }
+    }
+
+    private fun parsePhotoItem(item: JSONObject): PostMedia.Image? {
+        val rawUrl = item.optString("url").displayTextOrNull() ?: return null
+        val normalized = rawUrl.normalizedMediaUrl()
+        val variants = if (normalized != rawUrl) listOf(rawUrl) else emptyList()
+        val alt = item.optString("altText").displayTextOrNull()
+        return PostMedia.Image(
+            url = normalized,
+            variants = variants,
+            alt = alt,
+        )
+    }
+
+    private fun parseVideoItem(item: JSONObject): PostMedia.Video? {
+        val primaryUrl = item.optString("url").displayTextOrNull()?.normalizedMediaUrl()
+        val thumbnailUrl = item.optString("thumbnail_url").displayTextOrNull()?.normalizedMediaUrl()
+        val alt = item.optString("altText").displayTextOrNull()
+        val formats = item.optJSONArray("formats")
+        val variants =
+            buildList {
+                if (primaryUrl != null && (".mp4" in primaryUrl.lowercase() || ".m3u8" in primaryUrl.lowercase())) {
+                    add(primaryUrl)
+                }
+                if (formats != null) {
+                    for (index in 0 until formats.length()) {
+                        val formatUrl =
+                            formats
+                                .optJSONObject(index)
+                                ?.optString("url")
+                                ?.displayTextOrNull()
+                                ?.normalizedMediaUrl()
+                                ?: continue
+                        if (".mp4" in formatUrl.lowercase() || ".m3u8" in formatUrl.lowercase()) {
+                            add(formatUrl)
+                        }
+                    }
+                }
+            }.distinct().sortedByDescending { url -> url.videoVariantScore() }
+
+        if (variants.isEmpty() && thumbnailUrl == null) {
+            return null
+        }
+
+        return PostMedia.Video(
+            variants = variants,
+            url = variants.firstOrNull { url -> ".mp4" in url.lowercase() } ?: variants.firstOrNull(),
+            posterUrl = thumbnailUrl,
+            alt = alt,
+        )
+    }
 }
 
 internal object XSyndicationTweetParser {

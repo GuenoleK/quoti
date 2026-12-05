@@ -4,6 +4,7 @@ export type QuotiMessage =
   | {
       type: "QUOTI_GET_SELECTED_POST";
       observedVideoUrls?: string[];
+      expectedStatusUrl?: string;
     }
   | {
       type: "QUOTI_GET_CONTEXT_POST";
@@ -29,6 +30,10 @@ export type QuotiMessage =
       post: ExtractedPost;
     }
   | {
+      type: "QUOTI_FETCH_IMAGE_DATA_URL";
+      url: string;
+    }
+  | {
       type: "QUOTI_INLINE_POST_CAPTURED";
       post?: ExtractedPost;
     }
@@ -41,6 +46,13 @@ export type QuotiMessageResponse =
   | {
       status: "video-urls";
       observedVideoUrls: string[];
+    }
+  | {
+      status: "image-data-url";
+      dataUrl: string;
+    }
+  | {
+      status: "error";
     }
   | {
       status: "ready";

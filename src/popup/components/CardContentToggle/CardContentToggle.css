@@ -15,12 +15,15 @@
   left: var(--space-1);
   width: calc((100% - var(--space-2)) / 2);
   height: calc(100% - var(--space-2));
-  background: var(--color-surface-raised);
+  background: var(--color-control-active);
+  border: 1px solid var(--color-control-active-border);
   border-radius: calc(var(--radius-sm) - var(--space-1));
   box-shadow: var(--shadow-sm);
   transition:
     transform var(--duration-medium) cubic-bezier(0.22, 1, 0.36, 1),
-    background-color var(--duration-medium) ease;
+    background-color var(--duration-medium) ease,
+    border-color var(--duration-medium) ease,
+    box-shadow var(--duration-medium) ease;
 }
 
 .card-content-toggle[data-card-content-value="with-media"] .card-content-toggle__indicator {
@@ -31,7 +34,7 @@
   position: relative;
   z-index: 1;
   min-height: 34px;
-  color: var(--color-text-secondary);
+  color: var(--color-text-muted);
   background: transparent;
   border: 0;
   border-radius: calc(var(--radius-sm) - var(--space-1));
@@ -41,9 +44,14 @@
   transition: color var(--duration-medium) ease;
 }
 
+.card-content-toggle__button:hover:not(:disabled):not(.card-content-toggle__button--active) {
+  color: var(--color-text-secondary);
+}
+
 .card-content-toggle__button:disabled {
   color: var(--color-text-muted);
   cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .card-content-toggle__button:focus-visible {

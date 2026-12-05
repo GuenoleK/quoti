@@ -89,6 +89,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "QUOTI_FETCH_IMAGE_DATA_URL") {
+    void fetchImageAsDataUrl(message.url)
+      .then((dataUrl) => sendResponse(dataUrl ? { status: "image-data-url", dataUrl } : { status: "error" }))
+      .catch(() => sendResponse({ status: "error" }));
+    return true;
+  }
+
   if (message.type === "QUOTI_INLINE_POST_CAPTURED") {
     void handleInlinePostCaptured(message.post).finally(() => sendResponse({ status: "ready" }));
     return true;
@@ -263,7 +270,7 @@ async function hydrateRelatedPost(post: ExtractedPost): Promise<ExtractedPost> {
     await waitForTabReady(tab.id);
     await ensureContentScript(tab.id);
 
-    const extractedPost = await extractPostFromHydrationTab(tab.id);
+    const extractedPost = await extractPostFromHydrationTab(tab.id, relatedSourceUrl);
 
     if (!extractedPost) {
       return post;
@@ -346,7 +353,7 @@ async function writeHydratedRelatedPost(sourceUrl: string, post: ExtractedPost):
   });
 }
 
-async function extractPostFromHydrationTab(tabId: number): Promise<ExtractedPost | null> {
+async function extractPostFromHydrationTab(tabId: number, expectedStatusUrl: string): Promise<ExtractedPost | null> {
   let latestResponse: QuotiMessageResponse | null = null;
 
   for (const delay of [0, 850, 1600, 2600]) {
@@ -356,7 +363,8 @@ async function extractPostFromHydrationTab(tabId: number): Promise<ExtractedPost
 
     const response = (await chrome.tabs.sendMessage(tabId, {
       type: "QUOTI_GET_SELECTED_POST",
-      observedVideoUrls: await readObservedVideoUrls(tabId)
+      observedVideoUrls: await readObservedVideoUrls(tabId),
+      expectedStatusUrl
     })) as QuotiMessageResponse;
 
     latestResponse = response;
@@ -661,6 +669,50 @@ async function removeStoredObservedVideoUrls(tabId: number): Promise<void> {
   await chrome.storage.session.set({
     [observedVideoUrlsStorageKey]: nextCache
   });
+}
+
+async function fetchImageAsDataUrl(rawUrl: unknown): Promise<string | null> {
+  if (typeof rawUrl !== "string") {
+    return null;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  if (parsedUrl.protocol !== "https:") {
+    return null;
+  }
+
+  const response = await fetch(parsedUrl.toString(), {
+    credentials: "omit",
+    referrerPolicy: "no-referrer"
+  });
+
+  if (!response.ok) {
+    return null;
+  }
+
+  const buffer = await response.arrayBuffer();
+  const mimeType = response.headers.get("content-type")?.split(";")[0]?.trim() || "image/png";
+
+  return `data:${mimeType};base64,${arrayBufferToBase64(buffer)}`;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 8192;
+  const parts: string[] = [];
+
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    const chunk = bytes.subarray(index, index + chunkSize);
+    parts.push(String.fromCharCode(...chunk));
+  }
+
+  return btoa(parts.join(""));
 }
 
 function isTwitterVideoUrl(url: string): boolean {

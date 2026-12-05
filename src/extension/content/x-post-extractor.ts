@@ -42,6 +42,25 @@ const inlineButtonPreferenceVersion = 1;
 const maxLocalObservedVideoUrls = 120;
 const postElementSelector =
   'article, [role="article"], .feed-shared-update-v2, [data-urn^="urn:li:activity"], [data-pagelet^="FeedUnit_"]';
+const blockedReactTraversalKeys = new Set([
+  "return",
+  "sibling",
+  "child",
+  "alternate",
+  "stateNode",
+  "_owner",
+  "_store",
+  "dependencies",
+  "memoizedState",
+  "updateQueue",
+  "quoted_status_result",
+  "quoted_tweet_results",
+  "quoted_status",
+  "parent",
+  "replies",
+  "timeline",
+  "conversation"
+]);
 const avatarImageSelector =
   '[data-testid="Tweet-User-Avatar"] img, [data-testid^="UserAvatar-Container"] img, [data-testid="UserAvatar-Container-unknown"] img, img[src*="/profile_images/"], img[srcset*="/profile_images/"]';
 const avatarContainerSelector = '[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-testid="UserAvatar-Container-unknown"]';
@@ -99,8 +118,10 @@ export function disposeXPostExtractor(): void {
   removeInlineButtons();
 }
 
-export function extractSelectedXPost(observedVideoUrls: string[] = []): PostExtractionResult {
-  return extractArticle(getCandidateArticle(), "Open a supported social post or hover a post before opening Quoti.", observedVideoUrls);
+export function extractSelectedXPost(observedVideoUrls: string[] = [], expectedStatusUrl?: string): PostExtractionResult {
+  const article = expectedStatusUrl ? findArticleByStatusUrl(expectedStatusUrl) ?? getCandidateArticle() : getCandidateArticle();
+
+  return extractArticle(article, "Open a supported social post or hover a post before opening Quoti.", observedVideoUrls);
 }
 
 export function extractContextXPost(observedVideoUrls: string[] = []): PostExtractionResult {
@@ -505,6 +526,12 @@ function getCandidateArticle(): HTMLElement | null {
     return selectionArticle;
   }
 
+  const focalStatusArticle = getFocalStatusArticle();
+
+  if (focalStatusArticle) {
+    return focalStatusArticle;
+  }
+
   const mostVisibleArticle = getMostVisibleArticle();
 
   if (mostVisibleArticle) {
@@ -512,6 +539,45 @@ function getCandidateArticle(): HTMLElement | null {
   }
 
   return hoveredArticle?.isConnected ? hoveredArticle : null;
+}
+
+function getFocalStatusArticle(): HTMLElement | null {
+  if (!getCurrentPlatform().isX) {
+    return null;
+  }
+
+  const pageStatusId = extractStatusIdFromUrl(window.location.pathname);
+
+  if (!pageStatusId) {
+    return null;
+  }
+
+  return findArticleByStatusId(pageStatusId);
+}
+
+function findArticleByStatusUrl(statusUrl: string): HTMLElement | null {
+  const statusId = extractStatusIdFromUrl(statusUrl);
+
+  if (!statusId) {
+    return null;
+  }
+
+  return findArticleByStatusId(statusId);
+}
+
+function findArticleByStatusId(statusId: string): HTMLElement | null {
+  for (const article of getPostElements()) {
+    const primaryAuthorBlock = findPrimaryAuthorBlock(article);
+    const quoteContainer = findQuoteContainer(article, primaryAuthorBlock);
+    const time = findPrimaryTimeElement(article, quoteContainer);
+    const articleStatusId = extractStatusIdFromUrl(readSourceUrl(time));
+
+    if (articleStatusId === statusId) {
+      return article;
+    }
+  }
+
+  return null;
 }
 
 function getSelectionArticle(): HTMLElement | null {
@@ -567,13 +633,21 @@ function extractPostFromArticle(article: HTMLElement, observedVideoUrls: string[
 }
 
 function extractXPostFromArticle(article: HTMLElement, observedVideoUrls: string[]): ExtractedPost {
-  const authorBlock = article.querySelector<HTMLElement>('[data-testid="User-Name"]');
+  const authorBlock = findPrimaryAuthorBlock(article);
   const authorName = readAuthorName(authorBlock);
   const authorHandle = readAuthorHandle(authorBlock);
-  const { content, relatedContainer, relatedPost } = readPostContent(article, observedVideoUrls);
-  const authorAvatarUrl = readAuthorAvatarUrl(article, authorBlock, authorHandle, relatedContainer);
-  const time = article.querySelector<HTMLTimeElement>("time");
+  const candidateQuoteContainer = findQuoteContainer(article, authorBlock);
+  const time = findPrimaryTimeElement(article, candidateQuoteContainer);
   const sourceUrl = readSourceUrl(time);
+  const mainStatusId = extractStatusIdFromUrl(sourceUrl);
+  const validatedQuoteContainer = validateQuoteContainer(candidateQuoteContainer, mainStatusId);
+  const { content, relatedContainer, relatedPost } = readPostContent(
+    article,
+    observedVideoUrls,
+    validatedQuoteContainer,
+    mainStatusId
+  );
+  const authorAvatarUrl = readAuthorAvatarUrl(article, authorBlock, authorHandle, relatedContainer);
   const media = readPostMedia(article, observedVideoUrls, relatedContainer);
 
   return {
@@ -1169,7 +1243,7 @@ function hasExtractedPostContent(post: ExtractedPost): boolean {
 function readAuthorName(authorBlock: HTMLElement | null): string {
   const spans = Array.from(authorBlock?.querySelectorAll("span") ?? []);
   const name = spans
-    .map((span) => normalizeText(span.textContent))
+    .map((span) => normalizeText(readTweetTextBlockContent(span)))
     .find((text) => Boolean(text) && !text.startsWith("@") && !isAuthorSeparator(text));
 
   return name ?? "Unknown author";
@@ -1285,60 +1359,209 @@ function normalizeHandle(handle: string | undefined): string | undefined {
   return normalized || undefined;
 }
 
-function readPostContent(
-  article: HTMLElement,
-  observedVideoUrls: string[]
-): { content: string; relatedContainer?: HTMLElement | null; relatedPost?: RelatedPost } {
-  const tweetTextBlocks = Array.from(article.querySelectorAll<HTMLElement>('[data-testid="tweetText"]'));
-  const postBlocks = tweetTextBlocks
-    .map((block) => ({
-      block,
-      content: readTweetTextBlockContent(block)
-    }))
-    .filter(({ content }) => Boolean(content));
-  const text = postBlocks[0]?.content ?? "";
+function findPrimaryAuthorBlock(article: HTMLElement): HTMLElement | null {
+  return (
+    Array.from(article.querySelectorAll<HTMLElement>('[data-testid="User-Name"]')).find((element) =>
+      isWithinArticleRoot(element, article)
+    ) ?? article.querySelector<HTMLElement>('[data-testid="User-Name"]')
+  );
+}
 
-  if (text) {
-    const related = readRelatedPost(article, postBlocks[0].block, postBlocks.slice(1), observedVideoUrls);
+function findPrimaryTimeElement(article: HTMLElement, excludedContainer?: HTMLElement | null): HTMLTimeElement | null {
+  return (
+    Array.from(article.querySelectorAll<HTMLTimeElement>("time")).find(
+      (element) => isWithinArticleRoot(element, article) && !isInsideExcludedContainer(element, excludedContainer)
+    ) ?? null
+  );
+}
 
-    return {
-      content: text,
-      relatedContainer: related?.container,
-      relatedPost: related?.post
-    };
+function isWithinArticleRoot(element: Element, article: HTMLElement): boolean {
+  if (typeof element.closest !== "function") {
+    return true;
   }
 
+  const closestArticle = element.closest("article");
+
+  return !closestArticle || closestArticle === article;
+}
+
+function findQuoteContainer(article: HTMLElement, primaryAuthorBlock: HTMLElement | null): HTMLElement | null {
+  const secondaryAuthorBlocks = Array.from(article.querySelectorAll<HTMLElement>('[data-testid="User-Name"]')).filter(
+    (block) =>
+      block !== primaryAuthorBlock &&
+      isWithinArticleRoot(block, article) &&
+      !(typeof block.closest === "function" && block.closest('[data-testid="birdwatch-pivot"]'))
+  );
+
+  for (const authorBlock of secondaryAuthorBlocks) {
+    let current = authorBlock.parentElement;
+    let roleLinkCandidate: HTMLElement | null = null;
+    let highestContentCandidate: HTMLElement | null = null;
+
+    while (current && current !== article) {
+      if (primaryAuthorBlock && typeof current.contains === "function" && current.contains(primaryAuthorBlock)) {
+        break;
+      }
+
+      if (current.getAttribute?.("role") === "link" || current.tabIndex === 0) {
+        roleLinkCandidate = current;
+      }
+
+      if (hasQuoteContentSignal(current)) {
+        highestContentCandidate = current;
+      }
+
+      current = current.parentElement;
+    }
+
+    const candidate = roleLinkCandidate ?? highestContentCandidate;
+
+    if (candidate) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+function hasQuoteContentSignal(container: HTMLElement): boolean {
+  return Boolean(
+    container.querySelector(
+      '[data-testid="tweetText"], [data-testid="tweetPhoto"], [data-testid="videoComponent"], [data-testid="videoPlayer"], video, img[src*="/media/"], img[src*="/card_img/"], img[src*="_thumb/"]'
+    )
+  );
+}
+
+function validateQuoteContainer(container: HTMLElement | null, mainStatusId: string | undefined): HTMLElement | null {
+  if (!container) {
+    return null;
+  }
+
+  if (!mainStatusId) {
+    return container;
+  }
+
+  const containerStatusIds = collectContainerStatusIds(container);
+
+  if (containerStatusIds.length > 0 && !containerStatusIds.some((statusId) => isOlderSnowflakeId(statusId, mainStatusId))) {
+    return null;
+  }
+
+  return container;
+}
+
+function collectContainerStatusIds(container: HTMLElement): string[] {
+  const ids = new Set<string>();
+  const timeUrl = readSourceUrl(container.querySelector<HTMLTimeElement>("time"));
+  const timeId = extractStatusIdFromUrl(timeUrl);
+
+  if (timeId) {
+    ids.add(timeId);
+  }
+
+  Array.from(container.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]')).forEach((link) => {
+    const id = extractStatusIdFromUrl(normalizeStatusUrl(link.getAttribute("href")));
+
+    if (id) {
+      ids.add(id);
+    }
+  });
+
+  if (ids.size === 0) {
+    const reactUrl = readReactStatusUrl(container, undefined);
+    const reactId = extractStatusIdFromUrl(reactUrl);
+
+    if (reactId) {
+      ids.add(reactId);
+    }
+  }
+
+  return Array.from(ids);
+}
+
+function extractStatusIdFromUrl(value: string | undefined): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  return /\/status\/(\d+)/.exec(value)?.[1];
+}
+
+function isOlderSnowflakeId(candidateId: string | undefined, referenceId: string | undefined): boolean {
+  if (!candidateId || !referenceId) {
+    return true;
+  }
+
+  if (!/^\d+$/.test(candidateId) || !/^\d+$/.test(referenceId)) {
+    return true;
+  }
+
+  try {
+    return BigInt(candidateId) < BigInt(referenceId);
+  } catch {
+    return true;
+  }
+}
+
+function readPostContent(
+  article: HTMLElement,
+  observedVideoUrls: string[],
+  precomputedRelatedContainer?: HTMLElement | null,
+  mainStatusId?: string
+): { content: string; relatedContainer?: HTMLElement | null; relatedPost?: RelatedPost } {
+  const relatedContainer =
+    precomputedRelatedContainer !== undefined
+      ? precomputedRelatedContainer
+      : findQuoteContainer(article, findPrimaryAuthorBlock(article));
+  const primaryTextBlock =
+    Array.from(article.querySelectorAll<HTMLElement>('[data-testid="tweetText"]')).find(
+      (block) => isWithinArticleRoot(block, article) && !isInsideExcludedContainer(block, relatedContainer)
+    ) ?? null;
+  const content = primaryTextBlock ? readTweetTextBlockContent(primaryTextBlock) : "";
+  const related = relatedContainer
+    ? readRelatedPost(article, primaryTextBlock, relatedContainer, observedVideoUrls, mainStatusId)
+    : undefined;
+
   return {
-    content: ""
+    content,
+    relatedContainer: related?.container ?? relatedContainer,
+    relatedPost: related?.post
   };
 }
 
 function readRelatedPost(
-  article: HTMLElement,
-  primaryBlock: HTMLElement,
-  postBlocks: Array<{ block: HTMLElement; content: string }>,
-  observedVideoUrls: string[]
-): { container: HTMLElement | null; post: RelatedPost } | undefined {
-  const relatedBlock = postBlocks[0];
-
-  if (!relatedBlock) {
+  _article: HTMLElement,
+  _primaryBlock: HTMLElement | null,
+  precomputedRelatedContainer: HTMLElement | null,
+  observedVideoUrls: string[],
+  mainStatusId?: string
+): { container: HTMLElement | null; post?: RelatedPost } | undefined {
+  if (!precomputedRelatedContainer) {
     return undefined;
   }
 
-  const relatedContainer = findRelatedPostContainer(article, relatedBlock.block, primaryBlock);
-  const authorBlock = relatedContainer?.querySelector<HTMLElement>('[data-testid="User-Name"]') ?? null;
+  const authorBlock = precomputedRelatedContainer.querySelector<HTMLElement>('[data-testid="User-Name"]') ?? null;
   const authorName = authorBlock ? readAuthorName(authorBlock) : undefined;
   const authorHandle = authorBlock ? readAuthorHandle(authorBlock) : undefined;
-  const media = relatedContainer ? readPostMedia(relatedContainer, observedVideoUrls) : [];
-  const content = readBestRelatedPostContent(relatedBlock.content, relatedContainer, article);
-  const sourceUrl = relatedContainer ? readRelatedPostSourceUrl(relatedContainer) : undefined;
+  const media = readPostMedia(precomputedRelatedContainer, observedVideoUrls);
+  const relatedTextBlock = precomputedRelatedContainer?.querySelector<HTMLElement>('[data-testid="tweetText"]') ?? null;
+  const visibleContent = relatedTextBlock ? readTweetTextBlockContent(relatedTextBlock) : "";
+  const content = visibleContent ? readBestRelatedPostContent(visibleContent, precomputedRelatedContainer) : "";
+  const sourceUrl = readRelatedPostSourceUrl(precomputedRelatedContainer, mainStatusId);
+
+  if (!content.trim() && media.length === 0) {
+    return {
+      container: precomputedRelatedContainer,
+      post: undefined
+    };
+  }
 
   return {
-    container: relatedContainer,
+    container: precomputedRelatedContainer,
     post: {
       authorName,
       authorHandle,
-      authorAvatarUrl: relatedContainer ? readAuthorAvatarUrl(relatedContainer, authorBlock, authorHandle) : undefined,
+      authorAvatarUrl: readAuthorAvatarUrl(precomputedRelatedContainer, authorBlock, authorHandle),
       content,
       media,
       sourceUrl
@@ -1346,14 +1569,12 @@ function readRelatedPost(
   };
 }
 
-function readBestRelatedPostContent(visibleContent: string, relatedContainer: HTMLElement | null, article: HTMLElement): string {
-  const roots = [relatedContainer, article].filter((root): root is HTMLElement => Boolean(root));
-
-  if (roots.length === 0) {
+function readBestRelatedPostContent(visibleContent: string, relatedContainer: HTMLElement | null): string {
+  if (!relatedContainer) {
     return visibleContent;
   }
 
-  const candidates = roots.flatMap(readReactTextCandidates);
+  const candidates = readReactTextCandidates(relatedContainer);
   const normalizedVisibleContent = normalizePostContent(visibleContent);
   const compactVisibleContent = compactText(normalizedVisibleContent);
 
@@ -1425,7 +1646,7 @@ function readReactTextCandidates(root: HTMLElement): string[] {
 
   nodes.forEach((node) => {
     Object.keys(node)
-      .filter((key) => key.startsWith("__reactProps$") || key.startsWith("__reactFiber$"))
+      .filter((key) => key.startsWith("__reactProps$"))
       .forEach((key) => {
         const reactValue = (node as unknown as Record<string, unknown>)[key];
         const renderedText = normalizePostContent(readReactRenderedText(reactValue, new WeakSet<object>(), 0, false));
@@ -1438,7 +1659,7 @@ function readReactTextCandidates(root: HTMLElement): string[] {
       });
   });
 
-  return [...candidates];
+  return Array.from(candidates);
 }
 
 function readReactRenderedText(value: unknown, seen: WeakSet<object>, depth: number, includeSibling: boolean): string {
@@ -1523,6 +1744,7 @@ function collectReactTextCandidates(value: unknown, candidates: Set<string>, see
   }
 
   Object.entries(value as Record<string, unknown>)
+    .filter(([key]) => !blockedReactTraversalKeys.has(key))
     .sort(([keyA], [keyB]) => scoreReactTextCandidateKey(keyB) - scoreReactTextCandidateKey(keyA))
     .slice(0, 240)
     .forEach(([, item]) => collectReactTextCandidates(item, candidates, seen, depth + 1));
@@ -1594,16 +1816,82 @@ function readTweetTextBlockContent(block: HTMLElement): string {
   return normalizePostContent(parts.join(""));
 }
 
-function readRelatedPostSourceUrl(relatedContainer: HTMLElement): string | undefined {
+function readRelatedPostSourceUrl(relatedContainer: HTMLElement, mainStatusId?: string): string | undefined {
   const timeUrl = readSourceUrl(relatedContainer.querySelector<HTMLTimeElement>("time"));
 
-  if (timeUrl) {
+  if (timeUrl && isOlderSnowflakeId(extractStatusIdFromUrl(timeUrl), mainStatusId)) {
     return timeUrl;
   }
 
-  return Array.from(relatedContainer.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]'))
+  const linkUrl = Array.from(relatedContainer.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]'))
     .map((link) => normalizeStatusUrl(link.getAttribute("href")))
-    .find((url): url is string => Boolean(url));
+    .find((url): url is string => Boolean(url) && isOlderSnowflakeId(extractStatusIdFromUrl(url), mainStatusId));
+
+  if (linkUrl) {
+    return linkUrl;
+  }
+
+  return readReactStatusUrl(relatedContainer, mainStatusId);
+}
+
+function readReactStatusUrl(root: HTMLElement, mainStatusId?: string): string | undefined {
+  const seen = new WeakSet<object>();
+  const candidates: string[] = [];
+
+  Object.keys(root)
+    .filter((key) => key.startsWith("__reactProps$"))
+    .forEach((key) => collectReactStatusUrls((root as unknown as Record<string, unknown>)[key], candidates, seen, 0));
+
+  return candidates.find((url) => isOlderSnowflakeId(extractStatusIdFromUrl(url), mainStatusId));
+}
+
+function collectReactStatusUrls(value: unknown, candidates: string[], seen: WeakSet<object>, depth: number): void {
+  if (depth > 8 || candidates.length > 20 || value === null || value === undefined) {
+    return;
+  }
+
+  if (typeof value === "string") {
+    const normalized = normalizeStatusUrl(value);
+
+    if (normalized) {
+      candidates.push(normalized);
+    }
+    return;
+  }
+
+  if (typeof value !== "object" || seen.has(value)) {
+    return;
+  }
+
+  seen.add(value);
+
+  if (value instanceof Node || value instanceof Window) {
+    return;
+  }
+
+  if (Array.isArray(value)) {
+    value.slice(0, 40).forEach((item) => collectReactStatusUrls(item, candidates, seen, depth + 1));
+    return;
+  }
+
+  const record = value as Record<string, unknown>;
+  const id = typeof record.id_str === "string" ? record.id_str : typeof record.rest_id === "string" ? record.rest_id : undefined;
+  const userRecord = record.user as Record<string, unknown> | undefined;
+  const screenName =
+    typeof record.screen_name === "string"
+      ? record.screen_name
+      : typeof userRecord?.screen_name === "string"
+        ? userRecord.screen_name
+        : undefined;
+
+  if (id && /^\d+$/.test(id) && screenName) {
+    candidates.push(`https://x.com/${screenName}/status/${id}`);
+  }
+
+  Object.entries(record)
+    .filter(([key]) => !blockedReactTraversalKeys.has(key))
+    .slice(0, 80)
+    .forEach(([, item]) => collectReactStatusUrls(item, candidates, seen, depth + 1));
 }
 
 function normalizeStatusUrl(href: string | null): string | undefined {
@@ -1612,7 +1900,7 @@ function normalizeStatusUrl(href: string | null): string | undefined {
   }
 
   try {
-    const url = new URL(href, window.location.origin);
+    const url = new URL(href, typeof window !== "undefined" ? window.location.origin : "https://x.com");
 
     return /\/status\/\d+/.test(url.pathname) ? url.toString() : undefined;
   } catch {
@@ -1657,39 +1945,138 @@ function readSourceUrl(time: HTMLTimeElement | null): string | undefined {
 
 function readPostMedia(root: HTMLElement, observedVideoUrls: string[], excludedContainer?: HTMLElement | null): PostMedia[] {
   const videos = readPostVideos(root, observedVideoUrls, excludedContainer);
-  const images = readPostImages(root, excludedContainer);
+  const posterIdentities = new Set(
+    videos.map((video) => getTwitterImageIdentity(video.posterUrl)).filter((identity): identity is string => Boolean(identity))
+  );
+  const images = readPostImages(root, excludedContainer).filter((image) => {
+    const identity = getTwitterImageIdentity(image.url);
+
+    return !identity || !posterIdentities.has(identity);
+  });
 
   return [...videos, ...images];
 }
 
+function getTwitterImageIdentity(value: string | undefined): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  try {
+    const url = new URL(value);
+    const filename = url.pathname.split("/").filter(Boolean).pop() ?? "";
+
+    return filename.split(".")[0] || url.pathname;
+  } catch {
+    return undefined;
+  }
+}
+
 function readPostVideos(root: HTMLElement, observedVideoUrls: string[], excludedContainer?: HTMLElement | null): VideoPostMedia[] {
   const videoKeys = new Set<string>();
-  const videos = Array.from(root.querySelectorAll<HTMLVideoElement>("video")).filter((video) => !isInsideExcludedContainer(video, excludedContainer));
-  const articleVideoUrls = readArticleAttachedVideoUrls(root);
+  const results: VideoPostMedia[] = [];
+  const handledContainers = new Set<HTMLElement>();
+  const videos = Array.from(root.querySelectorAll<HTMLVideoElement>("video")).filter(
+    (video) => !isExcludedElement(video, root, excludedContainer)
+  );
 
-  return videos
-    .map((video): VideoPostMedia | null => {
-      const posterUrl = normalizeImageUrl(video.poster) ?? findVideoPosterUrl(video);
-      const videoUrls = readVideoUrls(video, posterUrl, observedVideoUrls, articleVideoUrls);
-      const url = videoUrls[0];
-      const key = url ?? posterUrl;
+  videos.forEach((video) => {
+    const container =
+      typeof video.closest === "function"
+        ? video.closest<HTMLElement>('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"]')
+        : null;
 
-      if (!key || videoKeys.has(key)) {
-        return null;
+    if (container) {
+      handledContainers.add(container);
+    }
+
+    const posterUrl = normalizeImageUrl(video.poster) ?? findVideoPosterUrl(video);
+    const containerVideoUrls = readArticleAttachedVideoUrls(container ?? video, excludedContainer);
+    const videoUrls = readVideoUrls(video, posterUrl, observedVideoUrls, containerVideoUrls);
+    const url = videoUrls[0];
+    const key = url ?? posterUrl;
+
+    if (!key || videoKeys.has(key)) {
+      return;
+    }
+
+    videoKeys.add(key);
+    results.push({
+      type: "video",
+      url,
+      posterUrl,
+      variants: videoUrls,
+      alt: readVideoAlt(video),
+      duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined
+    });
+  });
+
+  const placeholderContainers = Array.from(
+    root.querySelectorAll<HTMLElement>('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"]')
+  ).filter((container) => !isExcludedElement(container, root, excludedContainer) && !handledContainers.has(container));
+
+  placeholderContainers.forEach((container) => {
+    if (container.querySelector("video")) {
+      return;
+    }
+
+    const posterUrl = findVideoContainerPosterUrl(container);
+    const containerVideoUrls = readArticleAttachedVideoUrls(container, excludedContainer);
+    const videoUrls = resolveScopedVideoUrls([], posterUrl, containerVideoUrls, observedVideoUrls);
+    const url = videoUrls[0];
+    const key = url ?? posterUrl;
+
+    if (!key || videoKeys.has(key)) {
+      return;
+    }
+
+    videoKeys.add(key);
+    results.push({
+      type: "video",
+      url,
+      posterUrl,
+      variants: videoUrls,
+      alt: normalizeText(container.getAttribute?.("aria-label")) || undefined
+    });
+  });
+
+  return results;
+}
+
+function findVideoContainerPosterUrl(container: HTMLElement): string | undefined {
+  const images = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
+
+  for (const image of images) {
+    const source = readImageSourceUrl(image);
+    const thumbPoster = source ? normalizeImageUrl(source) : null;
+
+    if (thumbPoster) {
+      return thumbPoster;
+    }
+
+    const mediaPoster = normalizePostImageUrl(source);
+
+    if (mediaPoster) {
+      return mediaPoster;
+    }
+  }
+
+  const elements = [container, ...Array.from(container.querySelectorAll<HTMLElement>("*"))].slice(0, 40);
+
+  for (const element of elements) {
+    const background = readElementBackgroundImageValue(element);
+    const matches = background.match(/https?:\/\/pbs\.twimg\.com\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb|media)\/[^"'\s\\<>),\]}]+/g) ?? [];
+
+    for (const rawUrl of matches) {
+      const normalized = normalizeImageUrl(rawUrl) ?? normalizePostImageUrl(rawUrl);
+
+      if (normalized) {
+        return normalized;
       }
+    }
+  }
 
-      videoKeys.add(key);
-
-      return {
-        type: "video" as const,
-        url,
-        posterUrl,
-        variants: videoUrls,
-        alt: readVideoAlt(video),
-        duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined
-      };
-    })
-    .filter((media): media is VideoPostMedia => media !== null);
+  return undefined;
 }
 
 function readPostImages(root: HTMLElement, excludedContainer?: HTMLElement | null): ImagePostMedia[] {
@@ -1722,7 +2109,7 @@ function readPostImageCandidates(root: HTMLElement, excludedContainer?: HTMLElem
 
 function readPostDomImageCandidates(root: HTMLElement, excludedContainer?: HTMLElement | null): ImagePostMediaCandidate[] {
   return Array.from(root.querySelectorAll<HTMLImageElement>("img"))
-    .filter((image) => !isInsideExcludedContainer(image, excludedContainer))
+    .filter((image) => !isExcludedElement(image, root, excludedContainer))
     .map((image): ImagePostMediaCandidate | null => {
       const normalizedUrl = normalizePostImageUrl(readImageSourceUrl(image));
 
@@ -1739,7 +2126,13 @@ function readPostDomImageCandidates(root: HTMLElement, excludedContainer?: HTMLE
 }
 
 function readPostBackgroundImageCandidates(root: HTMLElement, excludedContainer?: HTMLElement | null): ImagePostMediaCandidate[] {
-  return getScopedElementCandidates(root, excludedContainer)
+  const mediaRoots = Array.from(
+    root.querySelectorAll<HTMLElement>('[data-testid="tweetPhoto"], [data-testid="card.wrapper"], [data-testid^="card.layout"], [data-testid="article-cover-image"]')
+  ).filter((element) => !isExcludedElement(element, root, excludedContainer));
+
+  return mediaRoots
+    .flatMap((mediaRoot) => [mediaRoot, ...Array.from(mediaRoot.querySelectorAll<HTMLElement>("*"))].slice(0, 40))
+    .filter((element) => !isExcludedElement(element, root, excludedContainer))
     .filter(isLikelyPostImageElement)
     .flatMap((element) => extractTwitterPostImageUrls(readElementBackgroundImageValue(element)))
     .map((url) => normalizePostImageUrl(url))
@@ -1750,25 +2143,36 @@ function readPostBackgroundImageCandidates(root: HTMLElement, excludedContainer?
 function readPostReactImageCandidates(root: HTMLElement, excludedContainer?: HTMLElement | null): ImagePostMediaCandidate[] {
   const urls = new Set<string>();
   const seen = new WeakSet<object>();
-  const nodes = getScopedElementCandidates(root, excludedContainer).filter((element) => !excludedContainer || !element.contains(excludedContainer));
+  const cardWrappers = Array.from(root.querySelectorAll<HTMLElement>('[data-testid="card.wrapper"]')).filter(
+    (element) => !isExcludedElement(element, root, excludedContainer)
+  );
+  const nodes = cardWrappers
+    .flatMap((wrapper) => [wrapper, ...Array.from(wrapper.querySelectorAll<HTMLElement>("*"))].slice(0, 40))
+    .filter((element) => !isExcludedElement(element, root, excludedContainer));
 
   nodes.forEach((node) => {
     Object.keys(node)
-      .filter((key) => key.startsWith("__reactProps$") || key.startsWith("__reactFiber$"))
+      .filter((key) => key.startsWith("__reactProps$"))
       .forEach((key) => collectTwitterPostImageUrls((node as unknown as Record<string, unknown>)[key], urls, seen, 0));
   });
 
-  return [...urls].map((url) => ({ url }));
+  return Array.from(urls).map((url) => ({ url }));
 }
 
-function getScopedElementCandidates(root: HTMLElement, excludedContainer?: HTMLElement | null): HTMLElement[] {
-  return [root, ...Array.from(root.querySelectorAll<HTMLElement>("*"))]
-    .filter((element) => !isInsideExcludedContainer(element, excludedContainer))
-    .slice(0, 260);
+function isExcludedElement(element: Element, root: HTMLElement, excludedContainer?: HTMLElement | null): boolean {
+  if (isInsideExcludedContainer(element, excludedContainer)) {
+    return true;
+  }
+
+  if (root.tagName === "ARTICLE" && !isWithinArticleRoot(element, root)) {
+    return true;
+  }
+
+  return false;
 }
 
 function isLikelyPostImageElement(element: HTMLElement): boolean {
-  if (element.closest(avatarContainerSelector)) {
+  if (typeof element.closest === "function" && element.closest(avatarContainerSelector)) {
     return false;
   }
 
@@ -1782,7 +2186,7 @@ function isLikelyPostImageElement(element: HTMLElement): boolean {
 }
 
 function readElementBackgroundImageValue(element: HTMLElement): string {
-  const values = [element.style.backgroundImage, element.getAttribute("style") ?? ""];
+  const values = [element.style?.backgroundImage ?? "", element.getAttribute?.("style") ?? ""];
 
   try {
     values.push(window.getComputedStyle(element).backgroundImage);
@@ -1812,7 +2216,7 @@ function collectTwitterPostImageUrls(value: unknown, urls: Set<string>, seen: We
 
   seen.add(value);
 
-  if (value instanceof Node || value instanceof Window) {
+  if ((typeof Node !== "undefined" && value instanceof Node) || (typeof Window !== "undefined" && value instanceof Window)) {
     return;
   }
 
@@ -1822,6 +2226,7 @@ function collectTwitterPostImageUrls(value: unknown, urls: Set<string>, seen: We
   }
 
   Object.entries(value as Record<string, unknown>)
+    .filter(([key]) => !blockedReactTraversalKeys.has(key))
     .slice(0, 160)
     .forEach(([, item]) => collectTwitterPostImageUrls(item, urls, seen, depth + 1));
 }
@@ -1855,35 +2260,60 @@ function readVideoUrls(
   video: HTMLVideoElement,
   posterUrl: string | undefined,
   observedVideoUrls: string[],
-  articleVideoUrls: string[]
+  containerVideoUrls: string[]
 ): string[] {
-  rememberLocalObservedVideoUrls(observedVideoUrls);
-  rememberLocalObservedVideoUrls(articleVideoUrls);
-
-  const candidates = [
+  const directUrls = [
     video.currentSrc,
     video.src,
-    ...Array.from(video.querySelectorAll<HTMLSourceElement>("source")).map((source) => source.src),
-    ...readObservedVideoUrls(posterUrl, articleVideoUrls),
-    ...readObservedVideoUrls(posterUrl, observedVideoUrls),
-    ...readObservedVideoUrls(posterUrl, readLocalObservedVideoUrls())
+    ...Array.from(video.querySelectorAll<HTMLSourceElement>("source")).map((source) => source.src)
   ];
 
-  return filterVideoUrlsForPoster(posterUrl, candidates);
+  return resolveScopedVideoUrls(directUrls, posterUrl, containerVideoUrls, observedVideoUrls);
 }
 
-function readArticleAttachedVideoUrls(article: HTMLElement): string[] {
+function resolveScopedVideoUrls(
+  directUrls: Array<string | undefined>,
+  posterUrl: string | undefined,
+  containerVideoUrls: string[],
+  observedVideoUrls: string[]
+): string[] {
+  rememberLocalObservedVideoUrls(observedVideoUrls);
+  rememberLocalObservedVideoUrls(containerVideoUrls);
+
+  const mediaId = extractTwitterVideoMediaId(posterUrl);
+
+  if (!mediaId) {
+    return filterVideoUrlsForPoster(undefined, [...directUrls, ...containerVideoUrls]);
+  }
+
+  return filterVideoUrlsForPoster(posterUrl, [
+    ...directUrls,
+    ...containerVideoUrls,
+    ...observedVideoUrls,
+    ...readLocalObservedVideoUrls()
+  ]);
+}
+
+function readArticleAttachedVideoUrls(root: HTMLElement, excludedContainer?: HTMLElement | null): string[] {
   const urls = new Set<string>();
   const seen = new WeakSet<object>();
-  const nodes = [article, ...Array.from(article.querySelectorAll<HTMLElement>("*"))].slice(0, 220);
+  const videoContainers = root.matches?.('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video')
+    ? [root]
+    : Array.from(
+        root.querySelectorAll<HTMLElement>('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video')
+      ).filter((element) => !isExcludedElement(element, root, excludedContainer));
+  const nodes = videoContainers
+    .flatMap((container) => [container, ...Array.from(container.querySelectorAll<HTMLElement>("*"))].slice(0, 60))
+    .filter((element) => !isExcludedElement(element, root, excludedContainer))
+    .slice(0, 180);
 
   nodes.forEach((node) => {
     Object.keys(node)
-      .filter((key) => key.startsWith("__reactProps$") || key.startsWith("__reactFiber$"))
+      .filter((key) => key.startsWith("__reactProps$"))
       .forEach((key) => collectTwitterVideoUrls((node as unknown as Record<string, unknown>)[key], urls, seen, 0));
   });
 
-  return [...urls].sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
+  return Array.from(urls).sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
 }
 
 function collectTwitterVideoUrls(value: unknown, urls: Set<string>, seen: WeakSet<object>, depth: number): void {
@@ -1906,7 +2336,7 @@ function collectTwitterVideoUrls(value: unknown, urls: Set<string>, seen: WeakSe
 
   seen.add(value);
 
-  if (value instanceof Node || value instanceof Window) {
+  if ((typeof Node !== "undefined" && value instanceof Node) || (typeof Window !== "undefined" && value instanceof Window)) {
     return;
   }
 
@@ -1916,6 +2346,7 @@ function collectTwitterVideoUrls(value: unknown, urls: Set<string>, seen: WeakSe
   }
 
   Object.entries(value as Record<string, unknown>)
+    .filter(([key]) => !blockedReactTraversalKeys.has(key))
     .slice(0, 160)
     .forEach(([, item]) => collectTwitterVideoUrls(item, urls, seen, depth + 1));
 }
@@ -1942,10 +2373,10 @@ function filterVideoUrlsForPoster(posterUrl: string | undefined, sourceUrls: Arr
     .filter((url) => !isVideoSegmentUrl(url));
 
   if (!mediaId) {
-    return [...new Set(urls)].sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
+    return Array.from(new Set(urls)).sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
   }
 
-  return [...new Set(urls.filter((url) => isMatchingTwitterVideoSourceId(url, mediaId)))].sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
+  return Array.from(new Set(urls.filter((url) => isMatchingTwitterVideoSourceId(url, mediaId)))).sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
 }
 
 function readLocalObservedVideoUrls(): string[] {
@@ -2153,7 +2584,9 @@ function normalizeTwitterImageUrl(
     return null;
   }
 
-  url.searchParams.set("name", "large");
+  if (pathname.includes("/media/")) {
+    url.searchParams.set("name", "large");
+  }
 
   return url.toString();
 }

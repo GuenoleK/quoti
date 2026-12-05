@@ -3206,17 +3206,19 @@ private fun RelatedPostBlock(
             )
         }
         if (showMedia && relatedPost.media.isNotEmpty()) {
-            Text(
-                text = relatedPost.content,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-                style =
-                    MaterialTheme.typography.bodyLarge.copy(
-                        fontSize = 15.sp,
-                        lineHeight = 21.sp,
-                    ),
-                color = contentColor,
-            )
+            if (relatedPost.content.isNotBlank()) {
+                Text(
+                    text = relatedPost.content,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                    style =
+                        MaterialTheme.typography.bodyLarge.copy(
+                            fontSize = 15.sp,
+                            lineHeight = 21.sp,
+                        ),
+                    color = contentColor,
+                )
+            }
             RemoteMedia(
                 media = relatedPost.media,
                 contentColor = contentColor,
@@ -3228,7 +3230,7 @@ private fun RelatedPostBlock(
                         .fillMaxWidth()
                         .height(148.dp),
             )
-        } else {
+        } else if (relatedPost.content.isNotBlank()) {
             Text(
                 text = relatedPost.content,
                 style = MaterialTheme.typography.bodyLarge,

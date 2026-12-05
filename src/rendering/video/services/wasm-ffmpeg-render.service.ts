@@ -172,7 +172,8 @@ function buildVideoFilter(mediaSource: VideoRenderMediaSource, template: VideoTe
   const sourceFilter = template.sourceCrop ? `crop=${buildSourceCropExpression(template.sourceCrop)},` : "";
 
   return [
-    `[0:v]${sourceFilter}scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1[media]`,
+    // Extend only the first frame to time zero; keep all later video/audio timestamps.
+    `[0:v]setpts='if(eq(N,0),min(0,PTS),PTS)',${sourceFilter}scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1[media]`,
     `color=c=black@0:s=${template.width}x${template.height},format=rgba[base]`,
     `[base][media]overlay=${x}:${y}:shortest=1[media_canvas]`,
     `[media_canvas][${templateInputIndex}:v]overlay=0:0:shortest=1,format=yuv420p[v]`

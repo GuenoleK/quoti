@@ -157,6 +157,34 @@ class XPostPageParserTest {
     }
 
     @Test
+    fun ignoresUserAndMediaIdsBetweenPostAnchorAndVideoVariants() {
+        val html =
+            """
+            "TweetResults:123":${"$"}R[1]={__typename:"TweetResults",rest_id:"123"},
+            "main":${"$"}R[2]={__typename:"Tweet",rest_id:"123"},
+            "user":${"$"}R[3]={__typename:"User",core:{__ref:"user-core"},rest_id:"900"},
+            "main-media":${"$"}R[4]={__typename:"ApiMediaEntity",id_str:"901",id:"902",type:"video",
+              media_url_https:"https://pbs.twimg.com/amplify_video_thumb/901/img/main.jpg",
+              video_info:{variants:[{url:"https://video.twimg.com/amplify_video/901/vid/640x360/main.mp4"}]}
+            },
+            "TweetResults:456":${"$"}R[5]={__typename:"TweetResults",rest_id:"456"},
+            "quoted":${"$"}R[6]={__typename:"Tweet",rest_id:"456"},
+            "quoted-user":${"$"}R[7]={__typename:"User",rest_id:"903"},
+            "quoted-media":${"$"}R[8]={__typename:"ApiMediaEntity",id_str:"904",type:"video",
+              media_url_https:"https://pbs.twimg.com/amplify_video_thumb/904/img/quoted.jpg",
+              video_info:{variants:[{url:"https://video.twimg.com/amplify_video/904/vid/640x360/quoted.mp4"}]}
+            }
+            """.trimIndent()
+
+        for ((statusId, mediaId, name) in listOf(Triple("123", "901", "main"), Triple("456", "904", "quoted"))) {
+            val media = XPostPageParser.extractMedia(html, "https://x.com/author/status/$statusId")
+            val video = media.single() as PostMedia.Video
+            assertEquals("https://video.twimg.com/amplify_video/$mediaId/vid/640x360/$name.mp4", video.url)
+            assertEquals("https://pbs.twimg.com/amplify_video_thumb/$mediaId/img/$name.jpg", video.posterUrl)
+        }
+    }
+
+    @Test
     fun extractsOnlyMediaForRequestedStatusWhenPageContainsRelatedMedia() {
         val html =
             """
@@ -538,6 +566,102 @@ class XPostPageParserTest {
                 html = html,
                 canonicalUrl = "https://x.com/main/status/123",
             ),
+        )
+    }
+
+    @Test
+    fun ignoresNewerCommentsAndRepliesEvenWithQuoteOrCardSignals() {
+        val html =
+            """
+            "TweetResults:2067889372402205117":${"$"}R[1]={__typename:"TweetResults",rest_id:"2067889372402205117"}
+            "reply":${"$"}R[2]={
+              rest_id:"2067999999999999999",
+              in_reply_to_status_id_str:"2067889372402205117",
+              reply_to_results:"https://x.com/commenter/status/2067999999999999999",
+              quoted_tweet_results:${"$"}R[3]={__ref:"TweetResults:2067950000000000000"}
+            }
+            <div data-href="/commenter/status/2067999999999999999" role="link">
+              <div class="line-clamp-5">Comment reply text</div>
+            </div>
+            """.trimIndent()
+
+        assertEquals(
+            null,
+            XPostPageParser.extractRelatedStatusUrl(
+                html = html,
+                canonicalUrl = "https://x.com/main/status/2067889372402205117",
+            ),
+        )
+    }
+
+    @Test
+    fun keepsTargetMediaWhenQuotedTweetReferencePrecedesIt() {
+        val html =
+            """
+            "TweetResults:2067889372402205117":${"$"}R[1]={
+              __typename:"Tweet",
+              rest_id:"2067889372402205117",
+              quoted_tweet_results:${"$"}R[2]={__ref:"TweetResults:2067874979631317467"},
+              media:"https://pbs.twimg.com/media/main-image.jpg?format=jpg&name=small"
+            }
+            """.trimIndent()
+
+        val media =
+            XPostPageParser.extractMedia(
+                html = html,
+                canonicalUrl = "https://x.com/main/status/2067889372402205117",
+            )
+
+        assertEquals(1, media.size)
+        assertEquals(
+            "https://pbs.twimg.com/media/main-image.jpg?format=jpg&name=large",
+            (media.single() as PostMedia.Image).url,
+        )
+    }
+
+    @Test
+    fun ignoresCommentMediaFollowingInReplyToTargetReference() {
+        val html =
+            """
+            "TweetResults:2067889372402205117":${"$"}R[1]={__typename:"Tweet",rest_id:"2067889372402205117",full_text:"Text only tweet"}
+            "TweetResults:2067999999999999999":${"$"}R[2]={
+              __typename:"Tweet",
+              rest_id:"2067999999999999999",
+              in_reply_to_status_url:"https://x.com/main/status/2067889372402205117",
+              media:"https://pbs.twimg.com/media/comment-image.jpg"
+            }
+            """.trimIndent()
+
+        val media =
+            XPostPageParser.extractMedia(
+                html = html,
+                canonicalUrl = "https://x.com/main/status/2067889372402205117",
+            )
+
+        assertTrue(media.isEmpty())
+    }
+
+    @Test
+    fun keepsOriginalCardImageUrlInVariantsFallback() {
+        val html =
+            """
+            {
+              "rest_id":"2069663474871853282",
+              "card_image":"https://pbs.twimg.com/card_img/2069662000000000000/preview.jpg?format=jpg&name=small"
+            }
+            """.trimIndent()
+
+        val media =
+            XPostPageParser.extractMedia(
+                html = html,
+                canonicalUrl = "https://x.com/RMCsport/status/2069663474871853282",
+            )
+
+        val image = media.single() as PostMedia.Image
+        assertEquals("https://pbs.twimg.com/card_img/2069662000000000000/preview.jpg?format=jpg&name=large", image.url)
+        assertEquals(
+            listOf("https://pbs.twimg.com/card_img/2069662000000000000/preview.jpg?format=jpg&name=small"),
+            image.variants,
         )
     }
 }

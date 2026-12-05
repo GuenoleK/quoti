@@ -7,10 +7,11 @@
 .post-card-preview__frame {
   contain: layout paint;
   min-width: 0;
-  padding: var(--space-3);
-  background: var(--color-surface-muted);
+  padding: var(--space-2);
+  background: var(--color-preview-frame);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  border-radius: 24px;
+  box-shadow: inset 0 1px 4px rgb(0 0 0 / 16%);
 }
 
 .post-card-preview__card {
@@ -18,7 +19,39 @@
   justify-self: center;
   width: min(100%, var(--card-export-width));
   max-width: 100%;
-  box-shadow: var(--shadow-sm);
+  border-radius: 22px;
+  box-shadow: var(--shadow-md);
+}
+
+.post-card-preview__card .context-card__inner {
+  gap: var(--space-4);
+  padding: var(--space-5);
+}
+
+.post-card-preview__card .context-card__quote,
+.post-card-preview__card[data-card-layout="portrait"] .context-card__quote,
+.post-card-preview__card[data-card-layout="compact"] .context-card__quote {
+  font-size: 1.25rem;
+  line-height: 1.38;
+}
+
+.post-card-preview__card .context-card__avatar--author {
+  width: 38px;
+  height: 38px;
+}
+
+.post-card-preview__card .context-card__related-post {
+  gap: var(--space-2);
+  padding: var(--space-3);
+}
+
+.post-card-preview__card .context-card__related-content {
+  font-size: 0.9375rem;
+  line-height: 1.42;
+}
+
+.post-card-preview__card .context-card__footer {
+  padding-top: var(--space-3);
 }
 
 .post-card-preview .context-card[data-card-layout="wide"] .context-card__inner {

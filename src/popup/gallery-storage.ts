@@ -69,6 +69,19 @@ export async function deleteGalleryCards(cardIds: string[]): Promise<GalleryCard
   return nextCards;
 }
 
+export async function restoreGalleryCards(cardsToRestore: GalleryCard[]): Promise<GalleryCard[]> {
+  const currentCards = await readGalleryCards();
+  const existingIds = new Set(currentCards.map((card) => card.id));
+  const mergedCards = [
+    ...currentCards,
+    ...cardsToRestore.filter((card) => !existingIds.has(card.id))
+  ].sort((left, right) => getTime(right.updatedAt) - getTime(left.updatedAt));
+
+  await writeGalleryCards(mergedCards);
+
+  return mergedCards;
+}
+
 export function mergeGalleryCard(cards: GalleryCard[], card: GalleryCard): GalleryCard[] {
   return [card, ...cards.filter((item) => item.id !== card.id)]
     .sort((left, right) => getTime(right.updatedAt) - getTime(left.updatedAt));

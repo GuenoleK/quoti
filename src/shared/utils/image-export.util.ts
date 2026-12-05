@@ -6,12 +6,13 @@ export async function exportNodeToPngDataUrl(node: HTMLElement): Promise<string>
   return withExportNode(node, (exportNode) => withExportReadyImages(exportNode, async () => {
     await waitForNodeAssets(exportNode);
 
-    const dataUrl = await toPng(exportNode, {
+    const backgroundColor = getComputedStyle(exportNode).backgroundColor || undefined;
+
+    return toPng(exportNode, {
+      backgroundColor,
       cacheBust: false,
       pixelRatio
     });
-
-    return clipPngDataUrlToNodeRadius(dataUrl, exportNode);
   }));
 }
 
@@ -19,11 +20,13 @@ export async function exportNodeToPngBlob(node: HTMLElement): Promise<Blob> {
   return withExportNode(node, (exportNode) => withExportReadyImages(exportNode, async () => {
     await waitForNodeAssets(exportNode);
 
+    const backgroundColor = getComputedStyle(exportNode).backgroundColor || undefined;
     const dataUrl = await toPng(exportNode, {
+      backgroundColor,
       cacheBust: false,
       pixelRatio
     });
-    return dataUrlToBlob(await clipPngDataUrlToNodeRadius(dataUrl, exportNode));
+    return dataUrlToBlob(dataUrl);
   }));
 }
 
@@ -76,11 +79,15 @@ async function withExportNode<T>(node: HTMLElement, callback: (exportNode: HTMLE
   const exportNode = node.cloneNode(true) as HTMLElement;
   const host = document.createElement("div");
 
+  removeHiddenMediaForExport(exportNode);
   prepareStaticMediaForExport(node, exportNode);
   enforceQuotiMark(exportNode);
   exportNode.classList.remove("post-card-preview__card");
   exportNode.style.width = "100%";
   exportNode.style.maxWidth = "none";
+  exportNode.style.borderRadius = "0";
+  exportNode.style.border = "0";
+  exportNode.style.boxShadow = "none";
 
   host.style.position = "fixed";
   host.style.left = "-10000px";
@@ -110,6 +117,15 @@ function enforceQuotiMark(exportNode: HTMLElement): void {
   mark.style.display = "";
   mark.style.visibility = "";
   mark.style.opacity = "";
+}
+
+function removeHiddenMediaForExport(exportNode: HTMLElement): void {
+  const hiddenMediaSelector =
+    exportNode.dataset.cardContentMode === "text-only"
+      ? ".context-card__media"
+      : ".context-card__media[hidden]";
+
+  exportNode.querySelectorAll(hiddenMediaSelector).forEach((element) => element.remove());
 }
 
 function prepareStaticMediaForExport(sourceNode: HTMLElement, exportNode: HTMLElement): void {
@@ -220,71 +236,6 @@ function getExportWidth(node: HTMLElement): number {
   return 540;
 }
 
-async function clipPngDataUrlToNodeRadius(dataUrl: string, node: HTMLElement): Promise<string> {
-  const radius = getNodeBorderRadius(node);
-
-  if (radius <= 0) {
-    return dataUrl;
-  }
-
-  const image = await loadImage(dataUrl);
-  const canvas = document.createElement("canvas");
-  const context = canvas.getContext("2d");
-
-  if (!context) {
-    throw new Error("Could not prepare PNG transparency.");
-  }
-
-  const bounds = node.getBoundingClientRect();
-  const scale = bounds.width > 0 ? image.naturalWidth / bounds.width : pixelRatio;
-
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
-  context.drawImage(image, 0, 0);
-  context.globalCompositeOperation = "destination-in";
-  context.fillStyle = "#000";
-  context.beginPath();
-  addRoundedRectPath(context, 0, 0, canvas.width, canvas.height, radius * scale);
-  context.fill();
-
-  return canvas.toDataURL("image/png");
-}
-
-function getNodeBorderRadius(node: HTMLElement): number {
-  return parseFloat(getComputedStyle(node).borderTopLeftRadius) || 0;
-}
-
-function addRoundedRectPath(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, radius: number): void {
-  const resolvedRadius = Math.min(radius, width / 2, height / 2);
-
-  context.moveTo(x + resolvedRadius, y);
-  context.lineTo(x + width - resolvedRadius, y);
-  context.quadraticCurveTo(x + width, y, x + width, y + resolvedRadius);
-  context.lineTo(x + width, y + height - resolvedRadius);
-  context.quadraticCurveTo(x + width, y + height, x + width - resolvedRadius, y + height);
-  context.lineTo(x + resolvedRadius, y + height);
-  context.quadraticCurveTo(x, y + height, x, y + height - resolvedRadius);
-  context.lineTo(x, y + resolvedRadius);
-  context.quadraticCurveTo(x, y, x + resolvedRadius, y);
-  context.closePath();
-}
-
-function loadImage(dataUrl: string): Promise<HTMLImageElement> {
-  const image = new Image();
-
-  image.decoding = "async";
-  image.src = dataUrl;
-
-  if (image.complete) {
-    return Promise.resolve(image);
-  }
-
-  return new Promise((resolve, reject) => {
-    image.addEventListener("load", () => resolve(image), { once: true });
-    image.addEventListener("error", () => reject(new Error("Could not load generated PNG.")), { once: true });
-  });
-}
-
 type ImageSnapshot = {
   crossOrigin: string | null;
   image: HTMLImageElement;
@@ -360,17 +311,32 @@ function restoreAttribute(element: HTMLElement, name: string, value: string | nu
 }
 
 async function fetchImageAsDataUrl(source: string): Promise<string> {
-  const response = await fetch(source, {
-    cache: "force-cache",
-    credentials: "omit",
-    referrerPolicy: "no-referrer"
-  });
+  try {
+    const response = await fetch(source, {
+      cache: "no-store",
+      credentials: "omit",
+      referrerPolicy: "no-referrer"
+    });
 
-  if (!response.ok) {
-    throw new Error(`Could not load export image: ${response.status}`);
+    if (response.ok) {
+      return await blobToDataUrl(await response.blob());
+    }
+  } catch {
+    // Fall back to the background service worker when direct CORS fetch fails.
   }
 
-  return blobToDataUrl(await response.blob());
+  if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+    const response = await chrome.runtime.sendMessage({
+      type: "QUOTI_FETCH_IMAGE_DATA_URL",
+      url: source
+    });
+
+    if (response?.status === "image-data-url" && typeof response.dataUrl === "string") {
+      return response.dataUrl;
+    }
+  }
+
+  throw new Error(`Could not load export image: ${source}`);
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {

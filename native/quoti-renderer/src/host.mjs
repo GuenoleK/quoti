@@ -291,7 +291,8 @@ function buildVideoFilter(template, hasAudioInput = false) {
   const templateInputIndex = hasAudioInput ? 2 : 1;
 
   return [
-    `[0:v]${sourceFilter}scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1[media]`,
+    // Extend only the first frame to time zero; keep all later video/audio timestamps.
+    `[0:v]setpts='if(eq(N,0),min(0,PTS),PTS)',${sourceFilter}scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1[media]`,
     `color=c=black@0:s=${canvasWidth}x${canvasHeight},format=rgba[base]`,
     `[base][media]overlay=${x}:${y}:shortest=1[media_canvas]`,
     `[media_canvas][${templateInputIndex}:v]overlay=0:0:shortest=1,crop=${canvasWidth}:${canvasHeight},format=yuv420p[v]`

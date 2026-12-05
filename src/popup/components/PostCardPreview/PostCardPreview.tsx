@@ -212,9 +212,11 @@ function RelatedPostCard({
           {authorHandle ? <span className="context-card__related-handle">{authorHandle}</span> : null}
         </div>
       </div>
-      <p className="context-card__related-content">
-        <EmojiText text={relatedPost.content} />
-      </p>
+      {relatedPost.content.trim() ? (
+        <p className="context-card__related-content">
+          <EmojiText text={relatedPost.content} />
+        </p>
+      ) : null}
       {layoutMedia && media.length > 0 ? (
         <PostCardMediaFigure
           active={active}

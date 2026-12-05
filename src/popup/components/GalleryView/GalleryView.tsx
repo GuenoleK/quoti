@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ExternalLink, FileText, Film, Grid2X2, Image, List, Search, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Check, ExternalLink, FileText, Film, Grid2X2, Image, List, Play, Search, Trash2, X } from "lucide-react";
 import type { ExtractedPost, PostMedia } from "../../../shared/types/post.types";
 import {
   createGallerySearchText,
@@ -16,11 +16,15 @@ type GalleryViewProps = {
   notice: string;
   query: string;
   selectedIds: Set<string>;
+  undoCount: number;
+  onBack: () => void;
   onClearSelection: () => void;
   onDeleteSelected: () => void;
   onOpenCard: (card: GalleryCard) => void;
   onQueryChange: (query: string) => void;
+  onSelectAll: (cardIds: string[]) => void;
   onToggleSelection: (cardId: string) => void;
+  onUndoDelete: () => void;
 };
 
 type GalleryFilter = "all" | "images" | "videos" | "text";
@@ -28,33 +32,57 @@ type GalleryFilter = "all" | "images" | "videos" | "text";
 const pageSize = 18;
 
 const galleryFilters: Array<{ label: string; value: GalleryFilter }> = [
-  { label: "Tous", value: "all" },
+  { label: "All", value: "all" },
   { label: "Images", value: "images" },
   { label: "Videos", value: "videos" },
-  { label: "Textes", value: "text" }
+  { label: "Text", value: "text" }
 ];
 
 export function GalleryView({
   cards,
   isLoading,
   notice,
+  onBack,
   onClearSelection,
   onDeleteSelected,
   onOpenCard,
   onQueryChange,
+  onSelectAll,
   onToggleSelection,
+  onUndoDelete,
   query,
-  selectedIds
+  selectedIds,
+  undoCount
 }: GalleryViewProps) {
   const loadMoreRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const filtersContainerRef = useRef<HTMLDivElement>(null);
+  const filterTabRefs = useRef<Partial<Record<GalleryFilter, HTMLButtonElement | null>>>({});
   const [activeFilter, setActiveFilter] = useState<GalleryFilter>("all");
   const [layoutMode, setLayoutMode] = useState<GalleryLayoutMode>("grid");
   const [visibleCount, setVisibleCount] = useState(pageSize);
-  const filteredCards = useMemo(() => filterGalleryCards(cards, query, activeFilter), [activeFilter, cards, query]);
+  const [isScrolled, setIsScrolled] = useState(false);
+  const [indicatorBounds, setIndicatorBounds] = useState<{ left: number; width: number } | null>(null);
+
+  const queryMatchedCards = useMemo(() => filterCardsByQuery(cards, query), [cards, query]);
+  const filterCounts = useMemo<Record<GalleryFilter, number>>(
+    () => ({
+      all: queryMatchedCards.length,
+      images: queryMatchedCards.filter((card) => matchesGalleryFilter(card.post, "images")).length,
+      videos: queryMatchedCards.filter((card) => matchesGalleryFilter(card.post, "videos")).length,
+      text: queryMatchedCards.filter((card) => matchesGalleryFilter(card.post, "text")).length
+    }),
+    [queryMatchedCards]
+  );
+  const filteredCards = useMemo(
+    () => queryMatchedCards.filter((card) => matchesGalleryFilter(card.post, activeFilter)),
+    [activeFilter, queryMatchedCards]
+  );
   const visibleCards = filteredCards.slice(0, visibleCount);
   const hasMore = visibleCount < filteredCards.length;
   const selectedCount = selectedIds.size;
   const isSelectionMode = selectedCount > 0;
+  const allVisibleSelected = filteredCards.length > 0 && filteredCards.every((card) => selectedIds.has(card.id));
 
   useEffect(() => {
     let cancelled = false;
@@ -74,22 +102,56 @@ export function GalleryView({
     setVisibleCount(pageSize);
   }, [activeFilter, cards, layoutMode, query]);
 
+  const measureIndicator = useCallback(() => {
+    const activeTab = filterTabRefs.current[activeFilter];
+
+    if (!activeTab) {
+      return;
+    }
+
+    setIndicatorBounds({
+      left: activeTab.offsetLeft,
+      width: activeTab.offsetWidth
+    });
+  }, [activeFilter]);
+
+  useLayoutEffect(() => {
+    measureIndicator();
+  }, [measureIndicator, filterCounts]);
+
+  useEffect(() => {
+    const container = filtersContainerRef.current;
+
+    if (!container || typeof ResizeObserver === "undefined") {
+      return;
+    }
+
+    const resizeObserver = new ResizeObserver(() => measureIndicator());
+    resizeObserver.observe(container);
+
+    return () => resizeObserver.disconnect();
+  }, [measureIndicator]);
+
   useEffect(() => {
     const loadMoreNode = loadMoreRef.current;
+    const scrollRoot = scrollContainerRef.current;
 
     if (!loadMoreNode || !hasMore) {
       return;
     }
 
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        setVisibleCount((count) => Math.min(count + pageSize, filteredCards.length));
-      }
-    });
+    const intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleCount((count) => Math.min(count + pageSize, filteredCards.length));
+        }
+      },
+      { root: scrollRoot }
+    );
 
-    observer.observe(loadMoreNode);
+    intersectionObserver.observe(loadMoreNode);
 
-    return () => observer.disconnect();
+    return () => intersectionObserver.disconnect();
   }, [filteredCards.length, hasMore]);
 
   const updateLayoutMode = (mode: GalleryLayoutMode) => {
@@ -97,91 +159,163 @@ export function GalleryView({
     void writeGalleryLayoutMode(mode);
   };
 
-  return (
-    <section className="gallery-view" aria-label="Bibliotheque Quoti">
-      <div className="gallery-view__controls">
-        <label className="gallery-view__search">
-          <Search size={17} aria-hidden="true" />
-          <input
-            className="gallery-view__search-input"
-            onChange={(event) => onQueryChange(event.target.value)}
-            placeholder="Rechercher texte ou URL"
-            type="search"
-            value={query}
-          />
-        </label>
+  const handleScroll = () => {
+    const scrollTop = scrollContainerRef.current?.scrollTop ?? 0;
+    setIsScrolled(scrollTop > 8);
+  };
 
-        <div className="gallery-view__library-row">
-          <div className="gallery-view__filters" role="tablist" aria-label="Filtrer la bibliotheque">
-            {galleryFilters.map((filter) => (
+  return (
+    <section className="gallery-view" aria-label="Quoti Library">
+      <div className={`gallery-view__top-fade${isScrolled ? " gallery-view__top-fade--visible" : ""}`} aria-hidden="true" />
+
+      <header className="gallery-view__header">
+        <button className="gallery-view__circle-button" onClick={onBack} type="button" title="Back" aria-label="Back">
+          <ArrowLeft size={18} aria-hidden="true" />
+        </button>
+
+        <h1 className="gallery-view__title">Library</h1>
+
+        {isSelectionMode ? (
+          <button
+            className="gallery-view__selection-cancel"
+            onClick={onClearSelection}
+            type="button"
+            title="Clear selection"
+            aria-label="Clear selection"
+          >
+            <X size={15} aria-hidden="true" />
+            <span>{selectedCount}</span>
+          </button>
+        ) : (
+          <button
+            className="gallery-view__circle-button"
+            onClick={() => updateLayoutMode(layoutMode === "grid" ? "list" : "grid")}
+            type="button"
+            title={layoutMode === "grid" ? "Show as list" : "Show as grid"}
+            aria-label={layoutMode === "grid" ? "Show as list" : "Show as grid"}
+          >
+            {layoutMode === "grid" ? <List size={18} aria-hidden="true" /> : <Grid2X2 size={18} aria-hidden="true" />}
+          </button>
+        )}
+      </header>
+
+      <div className="gallery-view__scroll" ref={scrollContainerRef} onScroll={handleScroll}>
+        <div className="gallery-view__filters" ref={filtersContainerRef} role="tablist" aria-label="Filter library">
+          {indicatorBounds ? (
+            <span
+              className="gallery-view__filter-indicator"
+              style={{
+                transform: `translateX(${indicatorBounds.left}px)`,
+                width: `${indicatorBounds.width}px`
+              }}
+              aria-hidden="true"
+            />
+          ) : null}
+
+          {galleryFilters.map((filter) => {
+            const isActive = activeFilter === filter.value;
+
+            return (
               <button
-                aria-selected={activeFilter === filter.value}
-                className={activeFilter === filter.value ? "gallery-view__filter gallery-view__filter--active" : "gallery-view__filter"}
+                aria-selected={isActive}
+                className={`gallery-view__filter${isActive ? " gallery-view__filter--active" : ""}`}
                 key={filter.value}
                 onClick={() => setActiveFilter(filter.value)}
+                ref={(node) => {
+                  filterTabRefs.current[filter.value] = node;
+                }}
                 role="tab"
                 type="button"
               >
-                {filter.label}
+                <span>{filter.label}</span>
+                {isActive ? <span className="gallery-view__filter-count">{filterCounts[filter.value]}</span> : null}
               </button>
-            ))}
-          </div>
-          <button
-            className="gallery-view__layout-button"
-            onClick={() => updateLayoutMode(layoutMode === "grid" ? "list" : "grid")}
-            type="button"
-            title={layoutMode === "grid" ? "Afficher en liste" : "Afficher en grille"}
-            aria-label={layoutMode === "grid" ? "Afficher en liste" : "Afficher en grille"}
-          >
-            {layoutMode === "grid" ? <List size={17} aria-hidden="true" /> : <Grid2X2 size={17} aria-hidden="true" />}
-          </button>
+            );
+          })}
         </div>
+
+        {notice ? <p className="gallery-view__notice">{notice}</p> : null}
+
+        {isLoading ? (
+          <GalleryEmptyState title="Loading" message="Reading saved cards from this browser." />
+        ) : visibleCards.length > 0 ? (
+          <>
+            <div className={`gallery-view__cards gallery-view__cards--${layoutMode}`}>
+              {visibleCards.map((card) => (
+                <GalleryCardItem
+                  card={card}
+                  key={card.id}
+                  layoutMode={layoutMode}
+                  onOpen={() => onOpenCard(card)}
+                  onToggleSelection={() => onToggleSelection(card.id)}
+                  selected={selectedIds.has(card.id)}
+                  selectionMode={isSelectionMode}
+                />
+              ))}
+            </div>
+            <div className="gallery-view__sentinel" ref={loadMoreRef} aria-hidden="true" />
+            {hasMore ? (
+              <button
+                className="gallery-view__load-more"
+                onClick={() => setVisibleCount((count) => Math.min(count + pageSize, filteredCards.length))}
+                type="button"
+              >
+                Load more
+              </button>
+            ) : null}
+          </>
+        ) : (
+          <GalleryEmptyState
+            title={cards.length > 0 ? "No results" : "No cards"}
+            message={cards.length > 0 ? "Try another search or filter." : "Captured posts will appear here automatically."}
+          />
+        )}
       </div>
 
-      {selectedCount > 0 ? (
-        <div className="gallery-view__selection-bar" aria-live="polite">
-          <span className="gallery-view__selection-count">{selectedCount} selectionnee{selectedCount > 1 ? "s" : ""}</span>
-          <button className="gallery-view__icon-button" onClick={onClearSelection} type="button" title="Annuler la selection" aria-label="Annuler la selection">
-            <X size={16} aria-hidden="true" />
-          </button>
-          <button className="gallery-view__danger-button" onClick={onDeleteSelected} type="button">
-            <Trash2 size={16} aria-hidden="true" />
-            <span>Supprimer</span>
+      <div className="gallery-view__bottom-fade" aria-hidden="true" />
+
+      {undoCount > 0 && !isSelectionMode ? (
+        <div className="gallery-view__undo-toast" role="status" aria-live="polite">
+          <span className="gallery-view__undo-text">
+            {undoCount} {undoCount === 1 ? "card deleted" : "cards deleted"}
+          </span>
+          <button className="gallery-view__undo-button" onClick={onUndoDelete} type="button">
+            Undo
           </button>
         </div>
       ) : null}
 
-      {notice ? <p className="gallery-view__notice">{notice}</p> : null}
-
-      {isLoading ? (
-        <GalleryEmptyState title="Chargement" message="Lecture des cartes sauvegardees dans ce navigateur." />
-      ) : visibleCards.length > 0 ? (
-        <>
-          <div className={`gallery-view__cards gallery-view__cards--${layoutMode}`}>
-            {visibleCards.map((card) => (
-              <GalleryCardItem
-                card={card}
-                key={card.id}
-                layoutMode={layoutMode}
-                onOpen={() => onOpenCard(card)}
-                onToggleSelection={() => onToggleSelection(card.id)}
-                selected={selectedIds.has(card.id)}
-                selectionMode={isSelectionMode}
-              />
-            ))}
-          </div>
-          <div className="gallery-view__sentinel" ref={loadMoreRef} aria-hidden="true" />
-          {hasMore ? (
-            <button className="gallery-view__load-more" onClick={() => setVisibleCount((count) => Math.min(count + pageSize, filteredCards.length))} type="button">
-              Charger plus
+      {isSelectionMode ? (
+        <div className="gallery-view__selection-sheet" aria-live="polite">
+          <span className="gallery-view__selection-count">{selectedCount} selected</span>
+          {!allVisibleSelected && filteredCards.length > 0 ? (
+            <button className="gallery-view__select-all-button" onClick={() => onSelectAll(filteredCards.map((card) => card.id))} type="button">
+              Select all
             </button>
           ) : null}
-        </>
+          <button className="gallery-view__danger-button" onClick={onDeleteSelected} type="button">
+            <Trash2 size={16} aria-hidden="true" />
+            <span>Delete</span>
+          </button>
+        </div>
       ) : (
-        <GalleryEmptyState
-          title={cards.length > 0 ? "Aucun resultat" : "Aucune carte"}
-          message={cards.length > 0 ? "Essaie un autre texte, auteur ou lien source." : "Les cartes capturees apparaitront ici automatiquement."}
-        />
+        <div className="gallery-view__search-dock">
+          <label className="gallery-view__search">
+            <Search size={18} aria-hidden="true" />
+            <input
+              className="gallery-view__search-input"
+              onChange={(event) => onQueryChange(event.target.value)}
+              placeholder="Search text or URL"
+              type="search"
+              value={query}
+            />
+            {query ? (
+              <button className="gallery-view__search-clear" onClick={() => onQueryChange("")} type="button" aria-label="Clear search">
+                <X size={15} aria-hidden="true" />
+              </button>
+            ) : null}
+          </label>
+        </div>
       )}
     </section>
   );
@@ -205,8 +339,15 @@ function GalleryCardItem({
   const post = card.post;
   const media = getPrimaryMedia(post);
   const mediaPreviewUrl = getMediaPreviewUrl(media);
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [mediaPreviewUrl]);
+
   const hasImage = hasImageMedia(post);
   const hasVideo = hasVideoMedia(post);
+  const showImage = Boolean(mediaPreviewUrl) && !imageFailed;
   const sourceHost = getSourceHost(post.sourceUrl);
   const cardClassName = [
     "gallery-card",
@@ -219,44 +360,88 @@ function GalleryCardItem({
 
   return (
     <article className={cardClassName}>
-      <button
-        className="gallery-card__selector"
-        onClick={onToggleSelection}
-        type="button"
-        title={selected ? "Retirer de la selection" : "Selectionner la carte"}
-        aria-label={selected ? "Retirer de la selection" : "Selectionner la carte"}
-        aria-pressed={selected}
-      >
-        <span className="gallery-card__check" aria-hidden="true">{selected ? <Check size={14} aria-hidden="true" /> : null}</span>
-      </button>
+      {layoutMode === "grid" ? (
+        <button
+          className="gallery-card__selector"
+          onClick={onToggleSelection}
+          type="button"
+          title={selected ? "Remove from selection" : "Select card"}
+          aria-label={selected ? "Remove from selection" : "Select card"}
+          aria-pressed={selected}
+        >
+          <span className="gallery-card__check" aria-hidden="true">
+            {selected ? <Check size={13} strokeWidth={2.5} aria-hidden="true" /> : null}
+          </span>
+        </button>
+      ) : null}
 
       <button className="gallery-card__open" onClick={selectionMode ? onToggleSelection : onOpen} type="button">
         <span className="gallery-card__media" data-media-state={hasVideo ? "video" : hasImage ? "image" : "text"}>
-          {mediaPreviewUrl ? (
-            <img className="gallery-card__image" crossOrigin="anonymous" decoding="async" loading="lazy" referrerPolicy="no-referrer" src={mediaPreviewUrl} alt="" />
+          {showImage ? (
+            <img
+              className="gallery-card__image"
+              crossOrigin="anonymous"
+              decoding="async"
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              src={mediaPreviewUrl}
+              alt=""
+              onError={() => setImageFailed(true)}
+            />
           ) : (
             <span className="gallery-card__fallback">
-              {hasVideo ? <Film size={26} aria-hidden="true" /> : hasImage ? <Image size={26} aria-hidden="true" /> : <FileText size={26} aria-hidden="true" />}
-              <span className="gallery-card__fallback-author">{getAuthorLabel(post)}</span>
-              <span className="gallery-card__fallback-text">{getPostExcerpt(post)}</span>
+              <span className="gallery-card__fallback-icon" aria-hidden="true">
+                {hasVideo ? <Film size={layoutMode === "grid" ? 24 : 22} /> : hasImage ? <Image size={layoutMode === "grid" ? 24 : 22} /> : <FileText size={layoutMode === "grid" ? 24 : 22} />}
+              </span>
+              <span className="gallery-card__fallback-copy">
+                <span className="gallery-card__fallback-author">{getAuthorLabel(post)}</span>
+                <span className="gallery-card__fallback-text">{getPostExcerpt(post)}</span>
+              </span>
             </span>
           )}
-          <span className="gallery-card__media-badge" aria-label={hasVideo ? "Carte video" : hasImage ? "Carte image" : "Carte texte"}>
-            {hasVideo ? <Film size={14} aria-hidden="true" /> : hasImage ? <Image size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" />}
-          </span>
+          {hasVideo ? (
+            <span className="gallery-card__video-badge" aria-label="Video card">
+              <Play size={11} fill="currentColor" aria-hidden="true" />
+            </span>
+          ) : null}
         </span>
 
-        <span className="gallery-card__body">
-          <span className="gallery-card__meta">
-            <span className="gallery-card__author">{getAuthorLabel(post)}</span>
-            <span className="gallery-card__date">{formatGalleryDate(card.updatedAt)}</span>
-          </span>
-          <span className="gallery-card__excerpt">{getPostExcerpt(post)}</span>
-          <span className="gallery-card__source">
-            {sourceHost ? <ExternalLink size={12} aria-hidden="true" /> : null}
-            <span>{sourceHost ?? "Aucune URL source"}</span>
-          </span>
-        </span>
+        {layoutMode === "list" ? (
+          <>
+            <span className="gallery-card__body">
+              <span className="gallery-card__meta">
+                <span className="gallery-card__author">{getAuthorLabel(post)}</span>
+                <span className="gallery-card__date">{formatGalleryDate(card.updatedAt)}</span>
+              </span>
+              <span className="gallery-card__excerpt">{getPostExcerpt(post)}</span>
+              <span className="gallery-card__source">
+                {sourceHost ? <ExternalLink size={11} aria-hidden="true" /> : null}
+                <span>{sourceHost ?? "Local capture"}</span>
+              </span>
+            </span>
+
+            <span
+              className={`gallery-card__list-selector${selected ? " gallery-card__list-selector--selected" : ""}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleSelection();
+              }}
+              role="checkbox"
+              aria-checked={selected}
+              aria-label={selected ? "Remove from selection" : "Select card"}
+              tabIndex={0}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onToggleSelection();
+                }
+              }}
+            >
+              {selected ? <Check size={13} strokeWidth={2.5} aria-hidden="true" /> : null}
+            </span>
+          </>
+        ) : null}
       </button>
     </article>
   );
@@ -271,22 +456,18 @@ function GalleryEmptyState({ message, title }: { message: string; title: string 
   );
 }
 
-function filterGalleryCards(cards: GalleryCard[], query: string, activeFilter: GalleryFilter): GalleryCard[] {
+function filterCardsByQuery(cards: GalleryCard[], query: string): GalleryCard[] {
   const tokens = query
     .toLocaleLowerCase()
     .split(/\s+/)
     .map((token) => token.trim())
     .filter(Boolean);
 
+  if (tokens.length === 0) {
+    return cards;
+  }
+
   return cards.filter((card) => {
-    if (!matchesGalleryFilter(card.post, activeFilter)) {
-      return false;
-    }
-
-    if (tokens.length === 0) {
-      return true;
-    }
-
     const searchText = card.searchText || createGallerySearchText(card.post);
 
     return tokens.every((token) => searchText.includes(token));
@@ -310,11 +491,11 @@ function matchesGalleryFilter(post: ExtractedPost, filter: GalleryFilter): boole
 }
 
 function getAuthorLabel(post: ExtractedPost): string {
-  return post.authorName.trim() || post.authorHandle.trim() || "Auteur inconnu";
+  return post.authorName.trim() || post.authorHandle.trim() || "Unknown author";
 }
 
 function getPostExcerpt(post: ExtractedPost): string {
-  return post.content.trim() || post.relatedPost?.content.trim() || "Post sans texte";
+  return post.content.trim() || post.relatedPost?.content.trim() || "Media post";
 }
 
 function getSourceHost(sourceUrl: string | undefined): string | undefined {
@@ -370,8 +551,6 @@ function formatGalleryDate(value: string): string {
 
   return new Intl.DateTimeFormat(undefined, {
     day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
     month: "short"
   }).format(date);
 }

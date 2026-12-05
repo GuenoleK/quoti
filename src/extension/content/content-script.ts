@@ -19,7 +19,7 @@ if (!window.__quotiContentScriptLoaded) {
     }
 
     if (message.type === "QUOTI_GET_SELECTED_POST") {
-      sendResponse(extractSelectedXPost(message.observedVideoUrls));
+      sendResponse(extractSelectedXPost(message.observedVideoUrls, message.expectedStatusUrl));
       return false;
     }
 

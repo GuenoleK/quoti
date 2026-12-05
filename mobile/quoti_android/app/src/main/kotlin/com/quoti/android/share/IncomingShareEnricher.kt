@@ -52,6 +52,7 @@ class IncomingShareEnricher(
                     authorHandle = enrichment.authorHandle ?: draft.post.authorHandle,
                     authorAvatarUrl = enrichment.authorAvatarUrl ?: draft.post.authorAvatarUrl,
                     content = enrichment.content ?: draft.post.content,
+                    publishedAt = enrichment.publishedAt ?: draft.post.publishedAt,
                     sourceUrl = enrichment.canonicalUrl ?: draft.post.sourceUrl,
                     media = enrichment.media.ifEmpty { draft.post.media },
                     relatedPost = enrichment.relatedPost ?: draft.post.relatedPost,
@@ -680,6 +681,17 @@ class XPostEnrichmentAdapter {
         includeRelatedPost: Boolean,
         visibleText: String? = null,
     ): XPostEnrichment? {
+        val statusId = sourceUrl.statusId()
+        if (statusId != null) {
+            fetchSyndicationPost(
+                statusId = statusId,
+                includeRelatedPost = includeRelatedPost,
+                visibleText = visibleText,
+            )?.let { syndicationPost ->
+                return syndicationPost
+            }
+        }
+
         val oEmbed = fetchOEmbed(sourceUrl) ?: return null
         val canonicalUrl = oEmbed.optString("url").displayTextOrNull()
         val authorUrl = oEmbed.optString("author_url").displayTextOrNull()
@@ -736,6 +748,30 @@ class XPostEnrichmentAdapter {
         )
     }
 
+    private fun fetchSyndicationPost(
+        statusId: String,
+        includeRelatedPost: Boolean,
+        visibleText: String?,
+    ): XPostEnrichment? {
+        val token = syndicationTokenForStatusId(statusId)
+        val endpoint = "https://cdn.syndication.twimg.com/tweet-result?id=$statusId&lang=en&token=$token"
+        val body = runCatching { fetchText(endpoint) }.getOrNull() ?: return null
+        val parsed =
+            XSyndicationTweetParser.parse(
+                jsonText = body,
+                requestedStatusId = statusId,
+                includeRelatedPost = includeRelatedPost,
+            ) ?: return null
+        val resolvedContent =
+            selectTweetText(
+                oEmbedContent = null,
+                pageContent = parsed.content,
+                visibleText = visibleText,
+            ) ?: parsed.content
+
+        return parsed.copy(content = resolvedContent)
+    }
+
     private fun fetchOEmbed(sourceUrl: String): JSONObject? {
         val encodedUrl = URLEncoder.encode(sourceUrl, StandardCharsets.UTF_8.name())
         val endpoint = "https://publish.twitter.com/oembed?omit_script=true&dnt=true&url=$encodedUrl"
@@ -770,9 +806,13 @@ data class XPostEnrichment(
     val content: String?,
     val media: List<PostMedia>,
     val relatedPost: RelatedPost?,
+    val publishedAt: String? = null,
 ) {
     fun toRelatedPost(): RelatedPost? {
-        val relatedContent = content?.takeIf { it.isNotBlank() } ?: return null
+        val relatedContent = content?.trim().orEmpty()
+        if (relatedContent.isEmpty() && media.isEmpty()) {
+            return null
+        }
         return RelatedPost(
             authorHandle = authorHandle.displayTextOrNull(),
             authorName = authorName.displayTextOrNull(),
@@ -781,6 +821,293 @@ data class XPostEnrichment(
             media = media,
             sourceUrl = canonicalUrl,
         )
+    }
+}
+
+internal fun syndicationTokenForStatusId(statusId: String): String {
+    val numericId = statusId.toDoubleOrNull() ?: return "1"
+    val value = (numericId / 1_000_000_000_000_000.0) * Math.PI
+    if (!value.isFinite() || value <= 0.0) {
+        return "1"
+    }
+
+    val intPart = kotlin.math.floor(value).toLong()
+    var frac = value - intPart.toDouble()
+    var delta = 0.5 * Math.ulp(value)
+    val digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    val out = StringBuilder(intPart.toString(36))
+    var count = 0
+
+    while (frac >= delta && count < 20) {
+        frac *= 36.0
+        delta *= 36.0
+        var digit = kotlin.math.floor(frac).toInt().coerceIn(0, 35)
+        frac -= digit
+        if (frac >= 0.5 && delta >= 0.5) {
+            digit = (digit + 1).coerceAtMost(35)
+            frac = 0.0
+        }
+        out.append(digits[digit])
+        count += 1
+    }
+
+    return out
+        .toString()
+        .replace(Regex("(0+|\\.)"), "")
+        .ifEmpty { "1" }
+}
+
+internal object XSyndicationTweetParser {
+    fun parse(
+        jsonText: String,
+        requestedStatusId: String? = null,
+        includeRelatedPost: Boolean = true,
+    ): XPostEnrichment? {
+        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        return parseTweetObject(
+            tweet = root,
+            requestedStatusId = requestedStatusId,
+            includeRelatedPost = includeRelatedPost,
+        )
+    }
+
+    private fun parseTweetObject(
+        tweet: JSONObject,
+        requestedStatusId: String? = null,
+        includeRelatedPost: Boolean = false,
+    ): XPostEnrichment? {
+        val idStr = tweet.optString("id_str").displayTextOrNull()
+        if (requestedStatusId != null && idStr != null && idStr != requestedStatusId) {
+            return null
+        }
+
+        val user = tweet.optJSONObject("user")
+        val screenName = user?.optString("screen_name")?.displayTextOrNull()
+        val authorHandle = screenName?.let { handle -> "@$handle" }
+        val authorName = user?.optString("name")?.displayTextOrNull()
+        val authorAvatarUrl =
+            user
+                ?.optString("profile_image_url_https")
+                ?.displayTextOrNull()
+                ?.normalizedProfileImageUrl()
+        val canonicalUrl =
+            if (screenName != null && idStr != null) {
+                "https://x.com/$screenName/status/$idStr"
+            } else {
+                null
+            }
+        val publishedAt = tweet.optString("created_at").displayTextOrNull()
+        val content = extractTweetText(tweet)
+        val media = extractTweetMedia(tweet)
+        val relatedPost =
+            if (includeRelatedPost) {
+                val relatedObject = tweet.optJSONObject("quoted_tweet") ?: tweet.optJSONObject("parent")
+                relatedObject
+                    ?.let { related ->
+                        parseTweetObject(
+                            tweet = related,
+                            requestedStatusId = null,
+                            includeRelatedPost = false,
+                        )
+                    }
+                    ?.toRelatedPost()
+            } else {
+                null
+            }
+
+        if (content.isNullOrBlank() && media.isEmpty() && relatedPost == null) {
+            return null
+        }
+
+        return XPostEnrichment(
+            canonicalUrl = canonicalUrl,
+            authorName = authorName,
+            authorHandle = authorHandle,
+            authorAvatarUrl = authorAvatarUrl,
+            content = content,
+            media = media,
+            relatedPost = relatedPost,
+            publishedAt = publishedAt,
+        )
+    }
+
+    private fun extractTweetText(tweet: JSONObject): String? {
+        val noteText =
+            tweet
+                .optJSONObject("note_tweet")
+                ?.let { note ->
+                    note.optString("text").displayTextOrNull()
+                        ?: note
+                            .optJSONObject("note_tweet_results")
+                            ?.optJSONObject("result")
+                            ?.optString("text")
+                            ?.displayTextOrNull()
+                }
+        if (noteText != null) {
+            return noteText.cleanTweetText()
+        }
+
+        var rawText = tweet.optString("text").displayTextOrNull() ?: return null
+        val urlEntities = tweet.optJSONObject("entities")?.optJSONArray("urls")
+        if (urlEntities != null) {
+            for (index in 0 until urlEntities.length()) {
+                val entity = urlEntities.optJSONObject(index) ?: continue
+                val shortUrl = entity.optString("url").displayTextOrNull() ?: continue
+                val expandedUrl = entity.optString("expanded_url").displayTextOrNull() ?: continue
+                rawText = rawText.replace(shortUrl, expandedUrl)
+            }
+        }
+
+        return rawText.cleanTweetText()
+    }
+
+    private fun extractTweetMedia(tweet: JSONObject): List<PostMedia> {
+        val mediaDetails = tweet.optJSONArray("mediaDetails")
+        if (mediaDetails != null && mediaDetails.length() > 0) {
+            val parsed =
+                buildList {
+                    for (index in 0 until mediaDetails.length()) {
+                        val item = mediaDetails.optJSONObject(index) ?: continue
+                        parseMediaDetail(item)?.let(::add)
+                    }
+                }.take(4)
+            if (parsed.isNotEmpty()) {
+                return parsed
+            }
+        }
+
+        val fallbackMedia = mutableListOf<PostMedia>()
+        tweet.optJSONObject("video")?.let { videoObject ->
+            val poster = videoObject.optString("poster").displayTextOrNull()?.normalizedMediaUrl()
+            val variantsArray = videoObject.optJSONArray("variants")
+            val variants =
+                buildList {
+                    if (variantsArray != null) {
+                        for (index in 0 until variantsArray.length()) {
+                            val src =
+                                variantsArray
+                                    .optJSONObject(index)
+                                    ?.optString("src")
+                                    ?.displayTextOrNull()
+                                    ?.normalizedMediaUrl()
+                                    ?: continue
+                            if (".mp4" in src.lowercase() || ".m3u8" in src.lowercase()) {
+                                add(src)
+                            }
+                        }
+                    }
+                }.distinct().sortedByDescending { url -> url.videoVariantScore() }
+            if (variants.isNotEmpty() || poster != null) {
+                fallbackMedia +=
+                    PostMedia.Video(
+                        variants = variants,
+                        url = variants.firstOrNull { url -> ".mp4" in url.lowercase() } ?: variants.firstOrNull(),
+                        posterUrl = poster,
+                    )
+            }
+        }
+
+        val photos = tweet.optJSONArray("photos")
+        if (photos != null) {
+            for (index in 0 until photos.length()) {
+                val photo = photos.optJSONObject(index) ?: continue
+                val rawUrl = photo.optString("url").displayTextOrNull() ?: continue
+                val normalized = rawUrl.normalizedMediaUrl()
+                val variants = if (normalized != rawUrl) listOf(rawUrl) else emptyList()
+                fallbackMedia +=
+                    PostMedia.Image(
+                        url = normalized,
+                        variants = variants,
+                        alt = photo.optString("accessibilityLabel").displayTextOrNull(),
+                    )
+            }
+        }
+
+        if (fallbackMedia.isNotEmpty()) {
+            return fallbackMedia.take(4)
+        }
+
+        val cardImageUrl = extractCardPreviewImageUrl(tweet.optJSONObject("card"))
+        return if (cardImageUrl != null) {
+            listOf(PostMedia.Image(url = cardImageUrl))
+        } else {
+            emptyList()
+        }
+    }
+
+    private fun parseMediaDetail(item: JSONObject): PostMedia? {
+        val type = item.optString("type").lowercase()
+        val rawMediaUrl = item.optString("media_url_https").displayTextOrNull()
+        val normalizedMediaUrl = rawMediaUrl?.normalizedMediaUrl()
+        val alt = item.optString("ext_alt_text").displayTextOrNull()
+        val videoInfo = item.optJSONObject("video_info")
+
+        if (type == "video" || type == "animated_gif" || videoInfo != null) {
+            val variantsArray = videoInfo?.optJSONArray("variants")
+            val variants =
+                buildList {
+                    if (variantsArray != null) {
+                        for (index in 0 until variantsArray.length()) {
+                            val variant = variantsArray.optJSONObject(index) ?: continue
+                            val url = variant.optString("url").displayTextOrNull()?.normalizedMediaUrl() ?: continue
+                            if (".mp4" in url.lowercase() || ".m3u8" in url.lowercase()) {
+                                add(url)
+                            }
+                        }
+                    }
+                }.distinct().sortedByDescending { url -> url.videoVariantScore() }
+
+            if (variants.isEmpty() && normalizedMediaUrl == null) {
+                return null
+            }
+
+            return PostMedia.Video(
+                variants = variants,
+                url = variants.firstOrNull { url -> ".mp4" in url.lowercase() } ?: variants.firstOrNull(),
+                posterUrl = normalizedMediaUrl,
+                alt = alt,
+            )
+        }
+
+        if (normalizedMediaUrl == null) {
+            return null
+        }
+
+        val variants = if (rawMediaUrl != normalizedMediaUrl) listOf(rawMediaUrl) else emptyList()
+        return PostMedia.Image(
+            url = normalizedMediaUrl,
+            variants = variants,
+            alt = alt,
+        )
+    }
+
+    private fun extractCardPreviewImageUrl(card: JSONObject?): String? {
+        val bindingValues = card?.optJSONObject("binding_values") ?: return null
+        val preferredKeys =
+            listOf(
+                "photo_image_full_size_large",
+                "summary_photo_image_large",
+                "player_image_large",
+                "thumbnail_image_large",
+                "photo_image_full_size",
+                "summary_photo_image",
+                "player_image",
+                "thumbnail_image",
+            )
+
+        for (key in preferredKeys) {
+            val imageUrl =
+                bindingValues
+                    .optJSONObject(key)
+                    ?.optJSONObject("image_value")
+                    ?.optString("url")
+                    ?.displayTextOrNull()
+            if (imageUrl != null && !imageUrl.contains("/profile_images/")) {
+                return imageUrl
+            }
+        }
+
+        return null
     }
 }
 
@@ -865,21 +1192,24 @@ internal object XPostPageParser {
             ?.let { media -> return media }
 
         val targetStatusId = canonicalUrl?.statusId()
+        val statusAnchors = if (targetStatusId != null) normalized.extractStatusAnchors() else emptyList()
         val belongsToTargetStatus: (IntRange) -> Boolean =
             if (targetStatusId == null) {
                 { true }
             } else {
-                { range -> normalized.mediaRangeBelongsToStatus(range, targetStatusId) }
+                { range -> mediaRangeBelongsToStatus(range, targetStatusId, statusAnchors) }
             }
-        val imageUrls =
+        val rawImageMatches =
             imageUrlPattern
                 .findAll(normalized)
                 .filter { match -> belongsToTargetStatus(match.range) }
-                .map { match -> match.value.normalizedMediaUrl() }
-                .filterNot { imageUrl -> imageUrl.contains("profile_images") }
-                .distinctBy { imageUrl -> imageUrl.mediaIdentity() }
+                .map { match -> match.value.normalizedRawMediaUrl() to match.value.normalizedMediaUrl() }
+                .filterNot { (_, imageUrl) -> imageUrl.contains("profile_images") }
+                .distinctBy { (_, imageUrl) -> imageUrl.mediaIdentity() }
                 .take(4)
                 .toList()
+        val imageUrls = rawImageMatches.map { (_, normalizedUrl) -> normalizedUrl }
+        val rawImageUrlByNormalized = rawImageMatches.associate { (rawUrl, normalizedUrl) -> normalizedUrl to rawUrl }
         val videos = extractVideos(normalized, imageUrls, belongsToTargetStatus)
         val videoPosters = videos.mapNotNull { media -> media.posterUrl }.toSet()
         val images =
@@ -887,7 +1217,13 @@ internal object XPostPageParser {
                 .filterNot { imageUrl -> imageUrl in videoPosters }
                 .distinctBy { imageUrl -> imageUrl.mediaIdentity() }
                 .take(4)
-                .map { imageUrl -> PostMedia.Image(url = imageUrl) }
+                .map { imageUrl ->
+                    val rawUrl = rawImageUrlByNormalized[imageUrl]
+                    PostMedia.Image(
+                        url = imageUrl,
+                        variants = if (rawUrl != null && rawUrl != imageUrl) listOf(rawUrl) else emptyList(),
+                    )
+                }
                 .toList()
 
         return (videos + images).take(4)
@@ -1045,7 +1381,7 @@ internal object XPostPageParser {
     ): String? {
         val normalized = html.normalizedHtml()
         val canonicalStatusId = canonicalUrl.statusId()
-        val quotedStatusIds = extractQuotedStatusIds(normalized)
+        val quotedStatusIds = extractQuotedStatusIds(normalized, canonicalStatusId)
         val candidates =
             statusUrlPattern
                 .findAll(normalized)
@@ -1062,21 +1398,62 @@ internal object XPostPageParser {
                 .toList()
 
         val selected =
-            candidates.firstOrNull { candidate -> candidate.statusId in quotedStatusIds }
-                ?: candidates.firstOrNull { candidate -> hasRelatedSignalAround(normalized, candidate.range) }
-                ?: candidates.firstOrNull { candidate -> hasEmbeddedStatusCardAround(normalized, candidate.range) }
+            candidates.firstOrNull { candidate ->
+                candidate.statusId in quotedStatusIds &&
+                    isCompatibleRelatedStatusId(candidate.statusId, canonicalStatusId, allowSyntheticExplicitQuote = true)
+            }
+                ?: candidates.firstOrNull { candidate ->
+                    hasRelatedSignalAround(normalized, candidate.range) &&
+                        isCompatibleRelatedStatusId(candidate.statusId, canonicalStatusId, allowSyntheticExplicitQuote = true)
+                }
+                ?: candidates.firstOrNull { candidate ->
+                    hasEmbeddedStatusCardAround(normalized, candidate.range) &&
+                        isCompatibleRelatedStatusId(candidate.statusId, canonicalStatusId, allowSyntheticExplicitQuote = false)
+                }
 
         return selected?.toString()
     }
 
-    private fun extractQuotedStatusIds(normalizedHtml: String): Set<String> {
-        return Regex(
-            pattern = """quoted_tweet_results.{0,400}?TweetResults:(\d+)""",
-            option = RegexOption.DOT_MATCHES_ALL,
-        )
-            .findAll(normalizedHtml)
-            .map { match -> match.groupValues[1] }
+    private fun extractQuotedStatusIds(
+        normalizedHtml: String,
+        canonicalStatusId: String?,
+    ): Set<String> {
+        val windows =
+            if (canonicalStatusId != null) {
+                extractTargetStatusWindows(normalizedHtml, canonicalStatusId)
+                    .map { window -> window.text }
+                    .ifEmpty { listOf(normalizedHtml) }
+            } else {
+                listOf(normalizedHtml)
+            }
+        val refPattern =
+            Regex(
+                pattern = """quoted_tweet_results.{0,400}?TweetResults:(\d+)""",
+                option = RegexOption.DOT_MATCHES_ALL,
+            )
+
+        return windows
+            .flatMap { window -> refPattern.findAll(window).map { match -> match.groupValues[1] }.toList() }
             .toSet()
+    }
+
+    private fun isCompatibleRelatedStatusId(
+        candidateStatusId: String,
+        canonicalStatusId: String?,
+        allowSyntheticExplicitQuote: Boolean,
+    ): Boolean {
+        val canonicalId = canonicalStatusId?.toLongOrNull() ?: return true
+        val candidateId = candidateStatusId.toLongOrNull() ?: return true
+
+        if (canonicalId >= 1_000_000_000_000L && candidateId >= 1_000_000_000_000L) {
+            return candidateId < canonicalId
+        }
+
+        if (allowSyntheticExplicitQuote) {
+            return true
+        }
+
+        return candidateId < canonicalId
     }
 
     private fun extractTargetStatusWindows(
@@ -1266,9 +1643,7 @@ internal object XPostPageParser {
         return "quoted_status" in window ||
             "quotedstatus" in window ||
             "quoted_status_permalink" in window ||
-            "quoted" in window ||
-            "reply_to_results" in window ||
-            "reply_to_user_results" in window
+            "quoted_tweet_results" in window
     }
 
     private fun hasEmbeddedStatusCardAround(
@@ -1466,13 +1841,17 @@ private fun String.normalizedHtml(): String {
         .decodeHtmlEntities()
 }
 
-private fun String.normalizedMediaUrl(): String {
+private fun String.normalizedRawMediaUrl(): String {
     return trim()
         .trimEnd('\\')
         .replace("\\/", "/")
         .replace("\\u002F", "/")
         .decodeHtmlEntities()
         .trimEnd(',', ';')
+}
+
+private fun String.normalizedMediaUrl(): String {
+    return normalizedRawMediaUrl()
         .replace(Regex("""([?&]name=)[A-Za-z0-9_]+"""), "$1large")
         .replace(Regex(""":(?:small|medium|large|orig)$"""), ":large")
 }
@@ -1502,11 +1881,11 @@ private fun IntRange.distanceTo(other: IntRange): Int {
     }
 }
 
-private fun String.mediaRangeBelongsToStatus(
+private fun mediaRangeBelongsToStatus(
     range: IntRange,
     statusId: String,
+    anchors: List<XStatusAnchor>,
 ): Boolean {
-    val anchors = extractStatusAnchors()
     val targetAnchors = anchors.filter { anchor -> anchor.statusId == statusId }
     if (targetAnchors.isEmpty()) {
         return true
@@ -1538,9 +1917,21 @@ private fun String.mediaRangeBelongsToStatus(
 }
 
 private fun String.extractStatusAnchors(): List<XStatusAnchor> {
-    val idAnchors =
-        Regex("""(?:\\?")?(?:rest_id|id_str|id)(?:\\?")?\s*:\s*\\?"?(\d+)""")
+    // X reuses numeric IDs for users and media. Only post records can delimit ownership.
+    val typedObjects =
+        Regex("""\{[^{}]{0,512}?(?:\\?")?__typename(?:\\?")?\s*:\s*\\?"([A-Za-z0-9_]+)""")
             .findAll(this)
+            .map { match ->
+                (match.range.first..findObjectEnd(match.range.first)) to match.groupValues[1]
+            }
+            .toList()
+    val idAnchors =
+        Regex("""(?:\\?")?rest_id(?:\\?")?\s*:\s*\\?"?(\d+)""")
+            .findAll(this)
+            .filter { match ->
+                val recordType = typedObjects.lastOrNull { (range, _) -> match.range.first in range }?.second
+                recordType == null || recordType == "Tweet" || recordType == "TweetResults"
+            }
             .map { match ->
                 XStatusAnchor(
                     statusId = match.groupValues[1],
@@ -1550,6 +1941,11 @@ private fun String.extractStatusAnchors(): List<XStatusAnchor> {
     val tweetResultAnchors =
         Regex("""TweetResults:(\d+)\b""")
             .findAll(this)
+            .filter { match ->
+                val prefixStart = (match.range.first - 36).coerceAtLeast(0)
+                val prefix = substring(prefixStart, match.range.first).lowercase()
+                "__ref" !in prefix && "quoted_tweet_results" !in prefix
+            }
             .map { match ->
                 XStatusAnchor(
                     statusId = match.groupValues[1],
@@ -1559,6 +1955,14 @@ private fun String.extractStatusAnchors(): List<XStatusAnchor> {
     val statusUrlAnchors =
         Regex("""(?:https://(?:x|twitter)\.com)?/[A-Za-z0-9_]{1,15}/status/(\d+)""")
             .findAll(this)
+            .filter { match ->
+                val prefixStart = (match.range.first - 60).coerceAtLeast(0)
+                val prefix = substring(prefixStart, match.range.first).lowercase()
+                "in_reply_to" !in prefix &&
+                    "quoted_status_permalink" !in prefix &&
+                    "conversation" !in prefix &&
+                    "expanded" !in prefix
+            }
             .map { match ->
                 XStatusAnchor(
                     statusId = match.groupValues[1],
@@ -1570,6 +1974,31 @@ private fun String.extractStatusAnchors(): List<XStatusAnchor> {
         .distinctBy { anchor -> anchor.statusId to anchor.range.first }
         .sortedBy { anchor -> anchor.range.first }
         .toList()
+}
+
+private fun String.findObjectEnd(start: Int): Int {
+    var depth = 0
+    var quote: Char? = null
+    var escaped = false
+    for (index in start until length) {
+        val char = this[index]
+        if (quote != null) {
+            if (escaped) {
+                escaped = false
+            } else if (char == '\\') {
+                escaped = true
+            } else if (char == quote) {
+                quote = null
+            }
+        } else {
+            when (char) {
+                '"', '\'' -> quote = char
+                '{' -> depth++
+                '}' -> if (--depth == 0) return index
+            }
+        }
+    }
+    return lastIndex
 }
 
 private fun String.isReservedXPathSegment(): Boolean {
@@ -1763,7 +2192,7 @@ private fun String.isStaticPlatformAssetUrl(platform: SocialPlatform): Boolean {
     }
 }
 
-private const val MaxMediaStatusAnchorDistance = 80_000
+private const val MaxMediaStatusAnchorDistance = 18_000
 private const val NearbyStatusAnchorDistance = 12_000
 
 private fun String.videoVariantScore(): Int {

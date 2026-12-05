@@ -27,6 +27,9 @@ export async function renderVideoTemplateAsset(templateNode: HTMLElement): Promi
   enforceQuotiMark(exportNode);
   exportNode.style.width = "100%";
   exportNode.style.maxWidth = "none";
+  exportNode.style.borderRadius = "0";
+  exportNode.style.border = "0";
+  exportNode.style.boxShadow = "none";
 
   if (exportNode.dataset.cardLayout === "wide") {
     exportNode.dataset.cardLayout = "portrait";
@@ -65,7 +68,9 @@ export async function renderVideoTemplateAsset(templateNode: HTMLElement): Promi
       x: Math.max(0, Math.round((mediaRect.left - cardRect.left) * videoTemplatePixelRatio)),
       y: Math.max(0, Math.round((mediaRect.top - cardRect.top) * videoTemplatePixelRatio))
     };
+    const backgroundColor = window.getComputedStyle(exportNode).backgroundColor || undefined;
     const blob = await toBlob(exportNode, {
+      backgroundColor,
       cacheBust: false,
       pixelRatio: videoTemplatePixelRatio
     });
@@ -75,6 +80,7 @@ export async function renderVideoTemplateAsset(templateNode: HTMLElement): Promi
     }
 
     const data = await createVideoTemplateOverlayData(blob, {
+      backgroundColor,
       borderColor: mediaStyle.borderColor,
       borderWidth: readPixelValue(mediaStyle.borderTopWidth) * videoTemplatePixelRatio,
       mediaRect: processedMediaRect,
@@ -202,6 +208,7 @@ function createVideoPlaceholder(): HTMLDivElement {
 async function createVideoTemplateOverlayData(
   blob: Blob,
   options: {
+    backgroundColor?: string;
     borderColor: string;
     borderWidth: number;
     mediaRect: VideoTemplateAsset["mediaRect"];
@@ -221,6 +228,10 @@ async function createVideoTemplateOverlayData(
 
   canvas.width = options.size.width;
   canvas.height = options.size.height;
+  if (options.backgroundColor) {
+    context.fillStyle = options.backgroundColor;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
   context.drawImage(bitmap, 0, 0);
   bitmap.close();
 

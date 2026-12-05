@@ -1,0 +1,432 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { loadFunctions } from "./source-functions.mjs";
+
+class MockNode {
+  constructor(nodeType, textContent = "") {
+    this.nodeType = nodeType;
+    this._textContent = textContent;
+    this.parentElement = null;
+  }
+
+  get textContent() {
+    return this._textContent;
+  }
+}
+MockNode.TEXT_NODE = 3;
+
+class MockElement extends MockNode {
+  constructor(tagName, attrs = {}, ...children) {
+    super(1, "");
+    this.tagName = tagName.toUpperCase();
+    this.attrs = { ...attrs };
+    this.style = { backgroundImage: "" };
+    this.tabIndex = typeof attrs.tabIndex === "number" ? attrs.tabIndex : -1;
+    this.childNodes = [];
+    children.forEach((child) => {
+      if (typeof child === "string") {
+        const textNode = new MockNode(3, child);
+        textNode.parentElement = this;
+        this.childNodes.push(textNode);
+      } else if (child) {
+        child.parentElement = this;
+        this.childNodes.push(child);
+      }
+    });
+  }
+
+  get textContent() {
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+
+  get children() {
+    return this.childNodes.filter((child) => child instanceof MockElement);
+  }
+
+  getAttribute(name) {
+    return name in this.attrs ? this.attrs[name] : null;
+  }
+
+  getBoundingClientRect() {
+    return this.attrs._rect ?? { top: 0, left: 0, right: 400, bottom: 300, width: 400, height: 300 };
+  }
+
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  matches(selectorList) {
+    return selectorList.split(",").some((sel) => matchesSingleSelector(this, sel.trim()));
+  }
+
+  closest(selectorList) {
+    let cur = this;
+    while (cur) {
+      if (cur instanceof MockElement && cur.matches(selectorList)) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selectorList) {
+    const out = [];
+    const visit = (node) => {
+      for (const child of node.childNodes) {
+        if (child instanceof MockElement) {
+          if (child.matches(selectorList)) {
+            out.push(child);
+          }
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return out;
+  }
+
+  querySelector(selectorList) {
+    return this.querySelectorAll(selectorList)[0] ?? null;
+  }
+}
+
+function matchesSingleSelector(el, selector) {
+  if (!selector) return false;
+  if (selector === "*") return true;
+
+  if (selector.includes(" ")) {
+    const parts = selector.split(/\s+/);
+    const tail = parts.pop();
+    if (!matchesSingleSelector(el, tail)) return false;
+    let cur = el.parentElement;
+    const ancestorSel = parts.join(" ");
+    while (cur) {
+      if (cur instanceof MockElement && matchesSingleSelector(cur, ancestorSel)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  const tagMatch = /^([a-zA-Z0-9_-]+)/.exec(selector);
+  if (tagMatch && el.tagName !== tagMatch[1].toUpperCase()) {
+    return false;
+  }
+
+  const attrPattern = /\[([a-zA-Z0-9_-]+)(?:([*^$]?=)"([^"]*)")?\]/g;
+  let match;
+  while ((match = attrPattern.exec(selector))) {
+    const [, attrName, op, expected] = match;
+    const actual = el.getAttribute(attrName);
+    if (actual === null || actual === undefined) return false;
+    if (!op) continue;
+    if (op === "=" && actual !== expected) return false;
+    if (op === "*=" && !actual.includes(expected)) return false;
+    if (op === "^=" && !actual.startsWith(expected)) return false;
+    if (op === "$=" && !actual.endsWith(expected)) return false;
+  }
+
+  return true;
+}
+
+class MockImage extends MockElement {
+  constructor(attrs = {}) {
+    super("IMG", attrs);
+    this.src = attrs.src ?? "";
+    this.currentSrc = attrs.currentSrc ?? this.src;
+    this.srcset = attrs.srcset ?? "";
+    this.alt = attrs.alt ?? "";
+  }
+}
+
+class MockVideo extends MockElement {
+  constructor(attrs = {}, ...children) {
+    super("VIDEO", attrs, ...children);
+    this.src = attrs.src ?? "";
+    this.currentSrc = attrs.currentSrc ?? this.src;
+    this.poster = attrs.poster ?? "";
+    this.duration = attrs.duration ?? 0;
+  }
+}
+
+class MockTime extends MockElement {
+  constructor(attrs = {}, ...children) {
+    super("TIME", attrs, ...children);
+    this.dateTime = attrs.dateTime ?? "";
+  }
+}
+
+const el = (tag, attrs = {}, ...children) => new MockElement(tag, attrs, ...children);
+const span = (text) => new MockElement("SPAN", {}, text);
+
+const extractor = loadFunctions(
+  "src/extension/content/x-post-extractor.ts",
+  [
+    "isOlderSnowflakeId",
+    "extractStatusIdFromUrl",
+    "normalizeTwitterImageUrl",
+    "normalizeImageUrl",
+    "normalizePostImageUrl",
+    "normalizeAuthorAvatarUrl",
+    "normalizeVideoUrl",
+    "isVideoSegmentUrl",
+    "scoreVideoUrl",
+    "isLikelyAudioOnlySourceUrl",
+    "isTwitterDashInitUrl",
+    "isTwitterHlsInitUrl",
+    "isLikelyPlayableMp4",
+    "extractTwitterVideoMediaId",
+    "extractTwitterVideoSourceId",
+    "isMatchingTwitterVideoSourceId",
+    "filterVideoUrlsForPoster",
+    "resolveScopedVideoUrls",
+    "rememberLocalObservedVideoUrls",
+    "readLocalObservedVideoUrls",
+    "collectTwitterPostImageUrls",
+    "extractTwitterPostImageUrls",
+    "extractXPostFromArticle",
+    "findPrimaryAuthorBlock",
+    "findPrimaryTimeElement",
+    "isWithinArticleRoot",
+    "findQuoteContainer",
+    "hasQuoteContentSignal",
+    "validateQuoteContainer",
+    "collectContainerStatusIds",
+    "readPostContent",
+    "readRelatedPost",
+    "readBestRelatedPostContent",
+    "readReactTextCandidates",
+    "readReactRenderedText",
+    "readReactProps",
+    "collectReactTextCandidates",
+    "collectKnownTweetTextCandidates",
+    "scoreReactTextCandidateKey",
+    "buildRelatedPostContentCandidate",
+    "getLastVisibleParagraph",
+    "sliceCandidateFromVisibleContent",
+    "scoreRelatedPostContentCandidate",
+    "readRelatedPostSourceUrl",
+    "readReactStatusUrl",
+    "collectReactStatusUrls",
+    "normalizeStatusUrl",
+    "readSourceUrl",
+    "readAuthorName",
+    "readAuthorHandle",
+    "readAuthorAvatarUrl",
+    "readAuthorAvatarCandidates",
+    "scoreAuthorAvatarCandidate",
+    "readAvatarLinkHandle",
+    "normalizeHandle",
+    "isAuthorSeparator",
+    "readTweetTextBlockContent",
+    "readPostMedia",
+    "getTwitterImageIdentity",
+    "readPostVideos",
+    "findVideoPosterUrl",
+    "findVideoContainerPosterUrl",
+    "readVideoAlt",
+    "readVideoUrls",
+    "readArticleAttachedVideoUrls",
+    "collectTwitterVideoUrls",
+    "extractTwitterVideoUrls",
+    "readPostImages",
+    "readPostImageCandidates",
+    "readPostDomImageCandidates",
+    "readPostBackgroundImageCandidates",
+    "readPostReactImageCandidates",
+    "isExcludedElement",
+    "isInsideExcludedContainer",
+    "isLikelyPostImage",
+    "isLikelyPostImageElement",
+    "readElementBackgroundImageValue",
+    "readImageSourceUrl",
+    "readBestSrcsetCandidate",
+    "normalizeText",
+    "compactText",
+    "normalizePostContent"
+  ],
+  {
+    Node: MockNode,
+    HTMLElement: MockElement,
+    HTMLImageElement: MockImage,
+    HTMLVideoElement: MockVideo,
+    HTMLTimeElement: MockTime,
+    Window: class {},
+    URL,
+    window: {
+      location: { origin: "https://x.com", hostname: "x.com", pathname: "/" },
+      getComputedStyle: () => ({ backgroundImage: "" })
+    },
+    document: { body: new MockElement("BODY") },
+    performance: { getEntriesByType: () => [] },
+    blockedReactTraversalKeys: new Set([
+      "return",
+      "sibling",
+      "child",
+      "alternate",
+      "stateNode",
+      "_owner",
+      "_store",
+      "dependencies",
+      "memoizedState",
+      "updateQueue",
+      "quoted_status_result",
+      "quoted_tweet_results",
+      "quoted_status",
+      "parent",
+      "replies",
+      "timeline",
+      "conversation"
+    ]),
+    avatarImageSelector:
+      '[data-testid="Tweet-User-Avatar"] img, [data-testid^="UserAvatar-Container"] img, [data-testid="UserAvatar-Container-unknown"] img, img[src*="/profile_images/"], img[srcset*="/profile_images/"]',
+    avatarContainerSelector: '[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-testid="UserAvatar-Container-unknown"]',
+    maxLocalObservedVideoUrls: 120,
+    localObservedVideoUrls: []
+  }
+);
+
+test("isOlderSnowflakeId rejects higher/equal IDs (comments) and accepts older IDs (quotes)", () => {
+  assert.equal(extractor.isOlderSnowflakeId("2067874979631317467", "2067889372402205117"), true);
+  assert.equal(extractor.isOlderSnowflakeId("2067889372402205117", "2067889372402205117"), false);
+  assert.equal(extractor.isOlderSnowflakeId("2067999999999999999", "2067889372402205117"), false);
+});
+
+test("normalizeTwitterImageUrl upgrades /media/ to large but preserves /card_img/ query params", () => {
+  assert.equal(
+    extractor.normalizePostImageUrl("https://pbs.twimg.com/media/Abc123?format=jpg&name=small"),
+    "https://pbs.twimg.com/media/Abc123?format=jpg&name=large"
+  );
+  assert.equal(
+    extractor.normalizePostImageUrl("https://pbs.twimg.com/card_img/2069662/preview.jpg?format=jpg&name=800x419"),
+    "https://pbs.twimg.com/card_img/2069662/preview.jpg?format=jpg&name=800x419"
+  );
+});
+
+test("resolveScopedVideoUrls never leaks tab-wide observedVideoUrls when poster mediaId is absent", () => {
+  const foreignObserved = ["https://video.twimg.com/amplify_video/999999/vid/avc1/720x720/other.mp4"];
+  const result = extractor.resolveScopedVideoUrls([], "https://pbs.twimg.com/media/generic-poster.jpg", [], foreignObserved);
+  assert.equal(result.length, 0);
+
+  const matched = extractor.resolveScopedVideoUrls(
+    [],
+    "https://pbs.twimg.com/amplify_video_thumb/999999/img/thumb.jpg",
+    [],
+    foreignObserved
+  );
+  assert.deepEqual([...matched], foreignObserved);
+});
+
+test("collectTwitterPostImageUrls ignores blocked React Fiber and quoted_status keys", () => {
+  const urls = new Set();
+  const seen = new WeakSet();
+  const props = {
+    cardUrl: "https://pbs.twimg.com/card_img/111/own.jpg?format=jpg&name=small",
+    return: { memoizedProps: { url: "https://pbs.twimg.com/media/foreign-parent.jpg" } },
+    sibling: { memoizedProps: { url: "https://pbs.twimg.com/media/foreign-sibling.jpg" } },
+    quoted_status_result: { url: "https://pbs.twimg.com/media/foreign-quote.jpg" }
+  };
+
+  extractor.collectTwitterPostImageUrls(props, urls, seen, 0);
+  assert.deepEqual([...urls], ["https://pbs.twimg.com/card_img/111/own.jpg?format=jpg&name=small"]);
+});
+
+test("extractXPostFromArticle isolates media-only quoted tweet and does not leak into main post media", () => {
+  const quoteImage = new MockImage({ src: "https://pbs.twimg.com/media/quote-only.jpg?format=jpg&name=small" });
+  const quoteContainer = el(
+    "DIV",
+    { role: "link", tabIndex: 0 },
+    el("DIV", { "data-testid": "User-Name" }, span("Quoted Author"), span("@quoted")),
+    el("A", { href: "/quoted/status/100" }, new MockTime({ dateTime: "2026-01-01T00:00:00Z" })),
+    el("DIV", { "data-testid": "tweetPhoto" }, quoteImage)
+  );
+  const article = el(
+    "ARTICLE",
+    {},
+    el("DIV", { "data-testid": "User-Name" }, span("Main Author"), span("@main")),
+    el("A", { href: "/main/status/200" }, new MockTime({ dateTime: "2026-01-02T00:00:00Z" })),
+    el("DIV", { "data-testid": "tweetText" }, "Commenting on this photo"),
+    quoteContainer
+  );
+
+  const post = extractor.extractXPostFromArticle(article, []);
+  assert.equal(post.content, "Commenting on this photo");
+  assert.equal(post.media.length, 0);
+  assert.ok(post.relatedPost);
+  assert.equal(post.relatedPost.content, "");
+  assert.equal(post.relatedPost.media.length, 1);
+  assert.equal(post.relatedPost.media[0].url, "https://pbs.twimg.com/media/quote-only.jpg?format=jpg&name=large");
+});
+
+test("extractXPostFromArticle handles text-less main tweet quoting another tweet", () => {
+  const quoteContainer = el(
+    "DIV",
+    { role: "link", tabIndex: 0 },
+    el("DIV", { "data-testid": "User-Name" }, span("Quoted Author"), span("@quoted")),
+    el("A", { href: "/quoted/status/100" }, new MockTime({ dateTime: "2026-01-01T00:00:00Z" })),
+    el("DIV", { "data-testid": "tweetText" }, "Original quoted words")
+  );
+  const article = el(
+    "ARTICLE",
+    {},
+    el("DIV", { "data-testid": "User-Name" }, span("Main Author"), span("@main")),
+    el("A", { href: "/main/status/200" }, new MockTime({ dateTime: "2026-01-02T00:00:00Z" })),
+    el("DIV", { "data-testid": "tweetPhoto" }, new MockImage({ src: "https://pbs.twimg.com/media/main-pic.jpg" })),
+    quoteContainer
+  );
+
+  const post = extractor.extractXPostFromArticle(article, []);
+  assert.equal(post.content, "");
+  assert.equal(post.media.length, 1);
+  assert.ok(post.relatedPost);
+  assert.equal(post.relatedPost.content, "Original quoted words");
+});
+
+test("extractXPostFromArticle captures unmounted video container via poster + observed video URL", () => {
+  const poster = new MockImage({ src: "https://pbs.twimg.com/ext_tw_video_thumb/777888/pu/img/frame.jpg" });
+  const videoContainer = el("DIV", { "data-testid": "videoComponent" }, poster);
+  const article = el(
+    "ARTICLE",
+    {},
+    el("DIV", { "data-testid": "User-Name" }, span("Video Author"), span("@vauthor")),
+    el("A", { href: "/vauthor/status/500" }, new MockTime({ dateTime: "2026-01-02T00:00:00Z" })),
+    el("DIV", { "data-testid": "tweetText" }, "Watch this"),
+    videoContainer
+  );
+
+  const post = extractor.extractXPostFromArticle(article, [
+    "https://video.twimg.com/ext_tw_video/777888/pu/vid/avc1/1280x720/clip.mp4?tag=12",
+    "https://video.twimg.com/ext_tw_video/999999/pu/vid/avc1/1280x720/unrelated.mp4?tag=12"
+  ]);
+  assert.equal(post.media.length, 1);
+  assert.equal(post.media[0].type, "video");
+  assert.equal(post.media[0].url, "https://video.twimg.com/ext_tw_video/777888/pu/vid/avc1/1280x720/clip.mp4?tag=12");
+});
+
+test("extractXPostFromArticle rejects embedded comment with higher Snowflake ID as relatedPost", () => {
+  const commentContainer = el(
+    "DIV",
+    { role: "link", tabIndex: 0 },
+    el("DIV", { "data-testid": "User-Name" }, span("Commenter"), span("@commenter")),
+    el("A", { href: "/commenter/status/2067999999999999999" }, new MockTime({ dateTime: "2026-01-03T00:00:00Z" })),
+    el("DIV", { "data-testid": "tweetText" }, "Reply comment text"),
+    el("DIV", { "data-testid": "tweetPhoto" }, new MockImage({ src: "https://pbs.twimg.com/media/comment-meme.jpg" }))
+  );
+  const article = el(
+    "ARTICLE",
+    {},
+    el("DIV", { "data-testid": "User-Name" }, span("Main Author"), span("@main")),
+    el("A", { href: "/main/status/2067889372402205117" }, new MockTime({ dateTime: "2026-01-02T00:00:00Z" })),
+    el("DIV", { "data-testid": "tweetText" }, "Main tweet text"),
+    commentContainer
+  );
+
+  const post = extractor.extractXPostFromArticle(article, []);
+  assert.equal(post.content, "Main tweet text");
+  assert.equal(post.relatedPost, undefined);
+});

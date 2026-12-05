@@ -17,10 +17,11 @@ import type { VideoRenderProgress } from "../rendering/video/video-render.types"
 import { EmptyState } from "./components/EmptyState/EmptyState";
 import { GalleryView } from "./components/GalleryView/GalleryView";
 import { CardContentToggle } from "./components/CardContentToggle/CardContentToggle";
+import { CardRelatedToggle } from "./components/CardRelatedToggle/CardRelatedToggle";
 import { CardThemeToggle } from "./components/CardThemeToggle/CardThemeToggle";
 import { PostCardActions } from "./components/PostCardPreview/PostCardActions/PostCardActions";
 import { PostCardPreview } from "./components/PostCardPreview/PostCardPreview";
-import { deleteGalleryCards, mergeGalleryCard, readGalleryCards, upsertGalleryCard, type GalleryCard } from "./gallery-storage";
+import { deleteGalleryCards, mergeGalleryCard, readGalleryCards, restoreGalleryCards, upsertGalleryCard, type GalleryCard } from "./gallery-storage";
 import "./Popup.css";
 
 type CaptureState = {
@@ -60,6 +61,7 @@ export function Popup() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ action: string; status: "success" | "error" } | null>(null);
   const [contentMode, setContentMode] = useState<CardContentMode>(defaultQuotiSettings.cardContentMode);
+  const [quotedPostVisible, setQuotedPostVisible] = useState(true);
   const [cardTheme, setCardTheme] = useState<CardTheme>(defaultQuotiSettings.cardTheme);
   const [settings, setSettings] = useState<QuotiSettings>(defaultQuotiSettings);
   const [settingsStatus, setSettingsStatus] = useState("Saved automatically.");
@@ -69,6 +71,8 @@ export function Popup() {
   const [galleryQuery, setGalleryQuery] = useState("");
   const [galleryNotice, setGalleryNotice] = useState("");
   const [selectedGalleryIds, setSelectedGalleryIds] = useState<Set<string>>(() => new Set());
+  const [deletedGalleryCards, setDeletedGalleryCards] = useState<GalleryCard[] | null>(null);
+  const undoTimeoutRef = useRef<number | null>(null);
   const [notice, setNotice] = useState<string>("");
   const [mediaRecoveryStatus, setMediaRecoveryStatus] = useState<MediaRecoveryStatus>("idle");
   const [videoWarmupStatus, setVideoWarmupStatus] = useState<VideoWarmupStatus>("idle");
@@ -79,6 +83,9 @@ export function Popup() {
 
     return () => {
       isMountedRef.current = false;
+      if (undoTimeoutRef.current !== null) {
+        window.clearTimeout(undoTimeoutRef.current);
+      }
     };
   }, []);
 
@@ -130,6 +137,10 @@ export function Popup() {
   useEffect(() => {
     void loadGalleryCards();
   }, [loadGalleryCards]);
+
+  useEffect(() => {
+    setQuotedPostVisible(true);
+  }, [capture.post?.id]);
 
   useEffect(() => {
     const preferredMode = contentModeOverrideRef.current ?? settings.cardContentMode;
@@ -479,13 +490,13 @@ export function Popup() {
   };
 
   const handleDownload = () => {
-    if (!capture.post) {
+    if (!displayedPost) {
       return;
     }
 
     void runAction("download", async () => {
-      const post = capture.post as ExtractedPost;
-      const videoMedia = getPrimaryVideo(post);
+      const post = displayedPost;
+      const videoMedia = contentMode === "with-media" ? getPrimaryVideo(post) : undefined;
 
       if (videoMedia) {
         const templateNode = videoExportRef.current ?? exportRef.current;
@@ -541,12 +552,12 @@ export function Popup() {
   };
 
   const handleCopyText = () => {
-    if (!capture.post) {
+    if (!displayedPost) {
       return;
     }
 
     void runAction("copy-text", async () => {
-      await copyTextToClipboard(formatPostAsText(capture.post as ExtractedPost));
+      await copyTextToClipboard(formatPostAsText(displayedPost));
     });
   };
 
@@ -602,13 +613,13 @@ export function Popup() {
     setCapture({
       post,
       status: "ready",
-      message: "Carte chargee depuis la bibliotheque."
+      message: "Card loaded from library."
     });
     setCardTheme(card.cardTheme);
     setContentMode(resolveCardContentModePreference(post, card.contentMode));
     setActiveView("capture");
     setSelectedGalleryIds(new Set());
-    setNotice("Carte chargee depuis la bibliotheque.");
+    setNotice("Card loaded from library.");
     void recoverMissingVideoMedia(post);
   };
 
@@ -626,6 +637,10 @@ export function Popup() {
     });
   };
 
+  const handleSelectAllGalleryCards = (cardIds: string[]) => {
+    setSelectedGalleryIds(new Set(cardIds));
+  };
+
   const handleDeleteSelectedGalleryCards = () => {
     const selectedIds = [...selectedGalleryIds];
 
@@ -633,11 +648,7 @@ export function Popup() {
       return;
     }
 
-    const confirmed = window.confirm(`Supprimer ${selectedIds.length} carte${selectedIds.length > 1 ? "s" : ""} sauvegardee${selectedIds.length > 1 ? "s" : ""} ?`);
-
-    if (!confirmed) {
-      return;
-    }
+    const removedCards = galleryCards.filter((card) => selectedGalleryIds.has(card.id));
 
     void deleteGalleryCards(selectedIds)
       .then((cards) => {
@@ -647,13 +658,49 @@ export function Popup() {
 
         setGalleryCards(cards);
         setSelectedGalleryIds(new Set());
-        setGalleryNotice(`${selectedIds.length} carte${selectedIds.length > 1 ? "s" : ""} supprimee${selectedIds.length > 1 ? "s" : ""}.`);
+        setGalleryNotice("");
+        setDeletedGalleryCards(removedCards);
+
+        if (undoTimeoutRef.current !== null) {
+          window.clearTimeout(undoTimeoutRef.current);
+        }
+
+        undoTimeoutRef.current = window.setTimeout(() => {
+          if (isMountedRef.current) {
+            setDeletedGalleryCards(null);
+          }
+          undoTimeoutRef.current = null;
+        }, 6000);
       })
       .catch((error) => {
         console.error("[Quoti] gallery delete failed", error);
         if (isMountedRef.current) {
-          setGalleryNotice("Les cartes selectionnees n'ont pas pu etre supprimees.");
+          setGalleryNotice("Selected cards could not be deleted.");
         }
+      });
+  };
+
+  const handleUndoDeleteGalleryCards = () => {
+    if (!deletedGalleryCards || deletedGalleryCards.length === 0) {
+      return;
+    }
+
+    const cardsToRestore = deletedGalleryCards;
+    setDeletedGalleryCards(null);
+
+    if (undoTimeoutRef.current !== null) {
+      window.clearTimeout(undoTimeoutRef.current);
+      undoTimeoutRef.current = null;
+    }
+
+    void restoreGalleryCards(cardsToRestore)
+      .then((cards) => {
+        if (isMountedRef.current) {
+          setGalleryCards(cards);
+        }
+      })
+      .catch((error) => {
+        console.error("[Quoti] gallery restore failed", error);
       });
   };
 
@@ -662,12 +709,13 @@ export function Popup() {
   const isCaptureView = activeView === "capture";
   const isGalleryView = activeView === "gallery";
   const isSettingsView = activeView === "settings";
-  const headerTitle = isSettingsView ? "Settings" : isGalleryView ? "Bibliotheque" : "Quoti";
-  const headerSubtitle = isSettingsView
-    ? "Tune capture and export."
-    : isGalleryView
-      ? `${galleryCards.length} carte${galleryCards.length === 1 ? "" : "s"} sauvegardee${galleryCards.length === 1 ? "" : "s"}`
-      : "Capture the post. Keep the context.";
+  const displayedPost = capture.post
+    ? quotedPostVisible
+      ? capture.post
+      : { ...capture.post, relatedPost: undefined }
+    : null;
+  const headerTitle = isSettingsView ? "Settings" : "Quoti";
+  const headerSubtitle = isSettingsView ? "Tune capture and export." : "Capture the post. Keep the context.";
   const statusNotice =
     notice ||
     (isRecoveringVideoMedia
@@ -677,8 +725,9 @@ export function Popup() {
         : "");
 
   return (
-    <main className="popup">
-      <header className="popup__header">
+    <main className={isGalleryView ? "popup popup--gallery" : "popup"}>
+      {!isGalleryView ? (
+        <header className="popup__header">
         {!isCaptureView ? (
           <div className="popup__brand">
             <button className="popup__settings-button" onClick={handleBackToCapture} type="button" title="Back" aria-label="Back">
@@ -708,7 +757,8 @@ export function Popup() {
             </button>
           </div>
         ) : null}
-      </header>
+        </header>
+      ) : null}
 
       {isSettingsView ? (
         <PopupSettings settings={settings} status={settingsStatus} onChange={updateSetting} />
@@ -717,32 +767,39 @@ export function Popup() {
           cards={galleryCards}
           isLoading={galleryStatus === "loading"}
           notice={galleryNotice}
+          onBack={handleBackToCapture}
           onClearSelection={() => setSelectedGalleryIds(new Set())}
           onDeleteSelected={handleDeleteSelectedGalleryCards}
           onOpenCard={handleOpenGalleryCard}
           onQueryChange={setGalleryQuery}
+          onSelectAll={handleSelectAllGalleryCards}
           onToggleSelection={handleToggleGallerySelection}
+          onUndoDelete={handleUndoDeleteGalleryCards}
           query={galleryQuery}
           selectedIds={selectedGalleryIds}
+          undoCount={deletedGalleryCards?.length ?? 0}
         />
-      ) : capture.post ? (
+      ) : displayedPost && capture.post ? (
         <div className="popup__content">
-          <PostCardPreview post={capture.post} contentMode={contentMode} cardTheme={cardTheme} exportRef={exportRef} />
+          <PostCardPreview post={displayedPost} contentMode={contentMode} cardTheme={cardTheme} exportRef={exportRef} />
           <div className="popup__toggles">
             <CardThemeToggle value={cardTheme} onChange={handleCardThemeChange} />
             <CardContentToggle
-              disabled={!hasAnyMedia(capture.post)}
+              disabled={!hasAnyMedia(displayedPost)}
               value={contentMode}
               onChange={handleCardContentModeChange}
             />
+            {capture.post.relatedPost ? (
+              <CardRelatedToggle value={quotedPostVisible} onChange={setQuotedPostVisible} />
+            ) : null}
           </div>
           <PostCardActions
             actionFeedback={actionFeedback}
             busyAction={busyAction}
-            canOpenSource={Boolean(capture.post.sourceUrl)}
+            canOpenSource={Boolean(displayedPost.sourceUrl)}
             downloadProgress={getVideoRenderProgressValue(videoRenderProgress)}
             downloadProgressLabel={getVideoRenderProgressLabel(videoRenderProgress)}
-            downloadMode={getPrimaryVideo(capture.post) ? "video" : "image"}
+            downloadMode={contentMode === "with-media" && getPrimaryVideo(displayedPost) ? "video" : "image"}
             isBusy={isBusy}
             onCopyImage={handleCopyImage}
             onCopySource={handleCopySource}
@@ -762,9 +819,9 @@ export function Popup() {
       )}
 
       {isCaptureView && statusNotice ? <p className="popup__notice" aria-live="polite">{statusNotice}</p> : null}
-      {isCaptureView && capture.post && getPrimaryVideo(capture.post) ? (
+      {isCaptureView && displayedPost && getPrimaryVideo(displayedPost) ? (
         <div className="popup__video-export-host" aria-hidden="true">
-          <PostCardPreview post={capture.post} contentMode="with-media" cardTheme={cardTheme} exportRef={videoExportRef} />
+          <PostCardPreview post={displayedPost} contentMode="with-media" cardTheme={cardTheme} exportRef={videoExportRef} />
         </div>
       ) : null}
     </main>
@@ -1154,7 +1211,9 @@ function hydratePostVideoUrls(post: ExtractedPost, observedVideoUrls: string[]):
     }
 
     const currentUrls = filterVideoSourceUrlsForMedia(item.posterUrl, [item.url, ...(item.variants ?? [])]);
-    const observedUrls = filterVideoSourceUrlsForMedia(item.posterUrl, observedVideoUrls);
+    const observedUrls = extractTwitterVideoMediaId(item.posterUrl)
+      ? filterVideoSourceUrlsForMedia(item.posterUrl, observedVideoUrls)
+      : [];
     const variants = mergeUrlList([...currentUrls, ...observedUrls]);
 
     if (variants.length === 0) {

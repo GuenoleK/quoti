@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Hls from "hls.js";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { CardContentMode, CardTheme, ExtractedPost, PostMedia, RelatedPost } from "../../../shared/types/post.types";
+import { deduplicateAuthorIdentity, formatRelatedPostContent } from "../../../shared/utils/card-carousel.util";
 import { formatPublishedDate } from "../../../card-generator/card-generator";
 import { SocialPlatformIcon } from "../../../card-generator/SocialPlatformIcon";
 import "../../../card-generator/card-template.css";
@@ -11,6 +13,10 @@ type PostCardPreviewProps = {
   contentMode: CardContentMode;
   cardTheme: CardTheme;
   exportRef?: React.Ref<HTMLDivElement>;
+  pageLabel?: string;
+  slideIndex?: number;
+  slideCount?: number;
+  onSelectSlide?: (index: number) => void;
 };
 
 type MediaSize = {
@@ -20,7 +26,16 @@ type MediaSize = {
 
 type CardLayout = "compact" | "portrait" | "square" | "wide";
 
-export function PostCardPreview({ post, contentMode, cardTheme, exportRef }: PostCardPreviewProps) {
+export function PostCardPreview({
+  post,
+  contentMode,
+  cardTheme,
+  exportRef,
+  pageLabel,
+  slideIndex = 0,
+  slideCount = 1,
+  onSelectSlide
+}: PostCardPreviewProps) {
   const isMountedRef = useRef(true);
   const [primaryMediaSize, setPrimaryMediaSize] = useState<MediaSize | null>(null);
   const [relatedMediaSize, setRelatedMediaSize] = useState<MediaSize | null>(null);
@@ -34,8 +49,9 @@ export function PostCardPreview({ post, contentMode, cardTheme, exportRef }: Pos
   const relatedMediaKey = getMediaCollectionKey(relatedMediaItems);
   const hasBodyContent = Boolean(post.content.trim() || post.relatedPost);
   const cardLayout = useMemo(() => resolveCardLayout(getLayoutContent(post), layoutMedia, layoutMediaSize), [layoutMedia, layoutMediaSize, post]);
-  const authorName = getDisplayText(post.authorName);
-  const authorHandle = getDisplayText(post.authorHandle);
+  const primaryAuthor = deduplicateAuthorIdentity(getDisplayText(post.authorName), getDisplayText(post.authorHandle));
+  const authorName = primaryAuthor.name;
+  const authorHandle = primaryAuthor.handle;
   const authorLabel = authorName ?? authorHandle ?? "";
 
   useEffect(() => {
@@ -136,11 +152,56 @@ export function PostCardPreview({ post, contentMode, cardTheme, exportRef }: Pos
 
             <footer className="context-card__footer">
               <SocialPlatformIcon platform={post.platform} />
-              <span className="context-card__mark">Quoti</span>
+              <div className="context-card__footer-end">
+                {pageLabel ? <span className="context-card__page-indicator">{pageLabel}</span> : null}
+                <span className="context-card__mark">Quoti</span>
+              </div>
             </footer>
           </div>
         </article>
       </div>
+      {slideCount > 1 && onSelectSlide ? (
+        <div className="post-card-preview__carousel-nav" aria-label="Carousel navigation">
+          <button
+            className="post-card-preview__carousel-button"
+            disabled={slideIndex <= 0}
+            onClick={() => onSelectSlide(slideIndex - 1)}
+            type="button"
+            title="Previous card"
+            aria-label="Previous card"
+          >
+            <ChevronLeft size={16} aria-hidden="true" />
+          </button>
+          <div className="post-card-preview__carousel-status">
+            <div className="post-card-preview__carousel-dots" role="tablist" aria-label="Cards">
+              {Array.from({ length: slideCount }, (_, index) => (
+                <button
+                  aria-label={`Card ${index + 1} of ${slideCount}`}
+                  aria-selected={index === slideIndex}
+                  className={`post-card-preview__carousel-dot${index === slideIndex ? " post-card-preview__carousel-dot--active" : ""}`}
+                  key={index}
+                  onClick={() => onSelectSlide(index)}
+                  role="tab"
+                  type="button"
+                />
+              ))}
+            </div>
+            <span className="post-card-preview__carousel-count">
+              {slideIndex + 1} / {slideCount}
+            </span>
+          </div>
+          <button
+            className="post-card-preview__carousel-button"
+            disabled={slideIndex >= slideCount - 1}
+            onClick={() => onSelectSlide(slideIndex + 1)}
+            type="button"
+            title="Next card"
+            aria-label="Next card"
+          >
+            <ChevronRight size={16} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -198,9 +259,11 @@ function RelatedPostCard({
 }) {
   const media = getRenderableMedia(relatedPost.media ?? []);
   const layoutMedia = getPrimaryMedia(media);
-  const authorName = getDisplayText(relatedPost.authorName);
-  const authorHandle = getDisplayText(relatedPost.authorHandle);
+  const relatedAuthor = deduplicateAuthorIdentity(getDisplayText(relatedPost.authorName), getDisplayText(relatedPost.authorHandle));
+  const authorName = relatedAuthor.name;
+  const authorHandle = relatedAuthor.handle;
   const authorLabel = authorName ?? authorHandle ?? "";
+  const formattedContent = formatRelatedPostContent(relatedPost.content);
 
   return (
     <aside className="context-card__related-post" aria-label="Post auquel l'auteur répond">
@@ -212,9 +275,9 @@ function RelatedPostCard({
           {authorHandle ? <span className="context-card__related-handle">{authorHandle}</span> : null}
         </div>
       </div>
-      {relatedPost.content.trim() ? (
+      {formattedContent ? (
         <p className="context-card__related-content">
-          <EmojiText text={relatedPost.content} />
+          <EmojiText text={formattedContent} />
         </p>
       ) : null}
       {layoutMedia && media.length > 0 ? (

@@ -69,6 +69,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -189,9 +191,12 @@ import com.quoti.android.BuildConfig
 import com.quoti.android.core.model.CardContentMode
 import com.quoti.android.core.model.CardTone
 import com.quoti.android.core.model.PostMedia
+import com.quoti.android.core.model.QuotiCarouselSlide
 import com.quoti.android.core.model.QuotiPost
 import com.quoti.android.core.model.RelatedPost
 import com.quoti.android.core.model.SocialPlatform
+import com.quoti.android.core.model.buildPostCarouselSlides
+import com.quoti.android.core.model.formatRelatedPostContent
 import com.quoti.android.core.model.hasMedia
 import com.quoti.android.data.QuotiGalleryRepository
 import com.quoti.android.export.QuotiExportType
@@ -295,6 +300,7 @@ data class QuotiUiSettings(
     val cardTone: CardTone = CardTone.Light,
     val contentMode: CardContentMode = CardContentMode.WithMedia,
     val quotedPostVisible: Boolean = true,
+    val carouselSplitEnabled: Boolean = false,
     val sourceActionsEnabled: Boolean = true,
 )
 
@@ -347,6 +353,9 @@ fun QuotiApp(
     var cardTone by rememberSaveable { mutableStateOf(CardTone.Light) }
     var contentMode by rememberSaveable { mutableStateOf(CardContentMode.WithMedia) }
     var quotedPostVisible by rememberSaveable { mutableStateOf(true) }
+    var carouselSplitSetting by rememberSaveable { mutableStateOf(galleryRepository.loadCarouselSplitEnabled()) }
+    var carouselModeEnabled by rememberSaveable { mutableStateOf(carouselSplitSetting) }
+    var activeCarouselSlideIndex by rememberSaveable { mutableIntStateOf(0) }
     var sourceActionsEnabled by rememberSaveable { mutableStateOf(true) }
     var activeExportId by rememberSaveable { mutableStateOf<String?>(null) }
     var activeExportTypeName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -372,6 +381,7 @@ fun QuotiApp(
             cardTone = cardTone,
             contentMode = contentMode,
             quotedPostVisible = quotedPostVisible,
+            carouselSplitEnabled = carouselSplitSetting,
             sourceActionsEnabled = sourceActionsEnabled,
         )
     val incomingShareKey =
@@ -396,6 +406,8 @@ fun QuotiApp(
 
     LaunchedEffect(post?.id) {
         quotedPostVisible = true
+        carouselModeEnabled = carouselSplitSetting
+        activeCarouselSlideIndex = 0
         pendingVideoExportPost = null
         selectedVideoExportSourceId = null
         activeMediaViewer = null
@@ -478,6 +490,8 @@ fun QuotiApp(
         exportType: QuotiExportType,
         exportContentMode: CardContentMode,
         selectedVideoSourceId: String? = null,
+        pageLabel: String? = null,
+        slideNumber: Int? = null,
     ) {
         if (isExportProcessing) {
             return
@@ -488,11 +502,13 @@ fun QuotiApp(
             runCatching {
                 QuotiExportWork.enqueue(
                     context = context,
-                    post = activePost.withQuotedPostVisibility(settings.quotedPostVisible),
+                    post = activePost,
                     exportType = exportType,
                     cardTone = settings.cardTone,
                     contentMode = exportContentMode,
                     selectedVideoSourceId = selectedVideoSourceId,
+                    pageLabel = pageLabel,
+                    slideNumber = slideNumber,
                 )
             }.fold(
                 onSuccess = { workId ->
@@ -547,6 +563,23 @@ fun QuotiApp(
         showGallery = visible
     }
 
+    val displayedCapturePost = post?.withQuotedPostVisibility(settings.quotedPostVisible)
+    val eligibleCarouselSlides =
+        remember(displayedCapturePost) {
+            displayedCapturePost?.let { buildPostCarouselSlides(it, enabled = true) }.orEmpty()
+        }
+    val activeCarouselSlides =
+        remember(displayedCapturePost, carouselModeEnabled) {
+            displayedCapturePost?.let { buildPostCarouselSlides(it, enabled = carouselModeEnabled) }.orEmpty()
+        }
+    val clampedSlideIndex =
+        if (activeCarouselSlides.isNotEmpty()) {
+            activeCarouselSlideIndex.coerceIn(0, activeCarouselSlides.lastIndex)
+        } else {
+            0
+        }
+    val activeSlide = activeCarouselSlides.getOrNull(clampedSlideIndex)
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = {
@@ -572,22 +605,33 @@ fun QuotiApp(
                     onCardToneChange = { cardTone = it },
                     onContentModeChange = { contentMode = it },
                     onQuotedPostVisibleChange = { quotedPostVisible = it },
+                    carouselEnabled = carouselModeEnabled,
+                    eligibleCarouselCount = eligibleCarouselSlides.size,
+                    carouselSlides = activeCarouselSlides,
+                    activeSlideIndex = clampedSlideIndex,
+                    onCarouselEnabledChange = { enabled ->
+                        carouselModeEnabled = enabled
+                        activeCarouselSlideIndex = 0
+                    },
+                    onActiveSlideIndexChange = { index -> activeCarouselSlideIndex = index },
                     onGalleryClick = { setGalleryVisible(true) },
                     onSettingsClick = { showSettings = true },
                     onCopyImage = {
-                        val activePost = post ?: return@QuotiCaptureScreen
+                        val slide = activeSlide ?: return@QuotiCaptureScreen
                         scope.launch {
                             runCatching {
                                 copyCardImage(
                                     context = context,
                                     clipboard = clipboard,
-                                    post = activePost.withQuotedPostVisibility(settings.quotedPostVisible),
+                                    post = slide.post,
                                     settings = settings,
+                                    pageLabel = slide.pageLabel,
+                                    slideNumber = if (slide.total > 1) slide.index + 1 else null,
                                 )
                             }.fold(
                                 onSuccess = {
                                     snackbarHostState.showSnackbar(
-                                        if (activePost.sourceUrl == null) {
+                                        if (slide.post.sourceUrl == null) {
                                             context.getString(R.string.snackbar_image_copied)
                                         } else {
                                             context.getString(R.string.snackbar_image_and_source_link_copied)
@@ -603,17 +647,65 @@ fun QuotiApp(
                         requestVideoExport(activePost)
                     },
                     onDownloadPng = {
-                        val activePost = post ?: return@QuotiCaptureScreen
-                        startExport(activePost, QuotiExportType.Image, settings.contentMode)
+                        val slide = activeSlide ?: return@QuotiCaptureScreen
+                        startExport(
+                            activePost = slide.post,
+                            exportType = QuotiExportType.Image,
+                            exportContentMode = settings.contentMode,
+                            pageLabel = slide.pageLabel,
+                            slideNumber = if (slide.total > 1) slide.index + 1 else null,
+                        )
+                    },
+                    onDownloadAllPngs = {
+                        val slidesToExport = activeCarouselSlides
+                        if (slidesToExport.size <= 1 || isExportProcessing) {
+                            return@QuotiCaptureScreen
+                        }
+                        scope.launch {
+                            runCatching {
+                                var lastUri: Uri? = null
+                                slidesToExport.forEach { slide ->
+                                    lastUri =
+                                        QuotiCardExporter.writePicturesPng(
+                                            context = context,
+                                            post = slide.post,
+                                            cardTone = settings.cardTone,
+                                            contentMode = settings.contentMode,
+                                            pageLabel = slide.pageLabel,
+                                            slideNumber = slide.index + 1,
+                                        )
+                                }
+                                lastUri
+                            }.fold(
+                                onSuccess = { savedUri ->
+                                    val msg = context.getString(R.string.export_carousel_saved, slidesToExport.size)
+                                    if (savedUri != null) {
+                                        snackbarHostState.showSavedMediaSnackbar(
+                                            context = context,
+                                            message = msg,
+                                            uri = savedUri,
+                                            mimeType = "image/png",
+                                        )
+                                    } else {
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                },
+                                onFailure = {
+                                    snackbarHostState.showSnackbar(context.getString(R.string.export_image_failed))
+                                },
+                            )
+                        }
                     },
                     onShareImage = {
-                        val activePost = post ?: return@QuotiCaptureScreen
+                        val slide = activeSlide ?: return@QuotiCaptureScreen
                         scope.launch {
                             runCatching {
                                 shareCardImage(
                                     context = context,
-                                    post = activePost.withQuotedPostVisibility(settings.quotedPostVisible),
+                                    post = slide.post,
                                     settings = settings,
+                                    pageLabel = slide.pageLabel,
+                                    slideNumber = if (slide.total > 1) slide.index + 1 else null,
                                 )
                             }.fold(
                                 onSuccess = {},
@@ -708,10 +800,20 @@ fun QuotiApp(
         SettingsSheet(
             settings = settings,
             onSourceActionsChange = { sourceActionsEnabled = it },
+            onCarouselSplitChange = { enabled ->
+                carouselSplitSetting = enabled
+                carouselModeEnabled = enabled
+                activeCarouselSlideIndex = 0
+                galleryRepository.saveCarouselSplitEnabled(enabled)
+            },
             onReset = {
                 cardTone = CardTone.Light
                 contentMode = CardContentMode.WithMedia
                 quotedPostVisible = true
+                carouselSplitSetting = false
+                carouselModeEnabled = false
+                activeCarouselSlideIndex = 0
+                galleryRepository.saveCarouselSplitEnabled(false)
                 sourceActionsEnabled = true
                 showSettings = false
             },
@@ -1113,11 +1215,18 @@ private fun QuotiCaptureScreen(
     onCardToneChange: (CardTone) -> Unit,
     onContentModeChange: (CardContentMode) -> Unit,
     onQuotedPostVisibleChange: (Boolean) -> Unit,
+    carouselEnabled: Boolean,
+    eligibleCarouselCount: Int,
+    carouselSlides: List<QuotiCarouselSlide>,
+    activeSlideIndex: Int,
+    onCarouselEnabledChange: (Boolean) -> Unit,
+    onActiveSlideIndexChange: (Int) -> Unit,
     onGalleryClick: () -> Unit,
     onSettingsClick: () -> Unit,
     onCopyImage: () -> Unit,
     onDownloadVideo: () -> Unit,
     onDownloadPng: () -> Unit,
+    onDownloadAllPngs: () -> Unit,
     onShareImage: () -> Unit,
     onOpenSource: () -> Unit,
     onClear: () -> Unit,
@@ -1132,12 +1241,17 @@ private fun QuotiCaptureScreen(
                 .padding(contentPadding),
     ) {
         readyPost?.let { post ->
+            val activeSlidePost = carouselSlides.getOrNull(activeSlideIndex)?.post
+                ?: post.withQuotedPostVisibility(settings.quotedPostVisible)
             QuotiActionToolbar(
-                post = post.withQuotedPostVisibility(settings.quotedPostVisible),
+                post = activeSlidePost,
                 sourceActionsEnabled = settings.sourceActionsEnabled,
+                slideIndex = activeSlideIndex,
+                slideCount = carouselSlides.size.coerceAtLeast(1),
                 onCopyImage = onCopyImage,
                 onDownloadVideo = onDownloadVideo,
                 onDownloadPng = onDownloadPng,
+                onDownloadAllPngs = onDownloadAllPngs,
                 onShareImage = onShareImage,
                 onOpenSource = onOpenSource,
                 onClear = onClear,
@@ -1167,12 +1281,52 @@ private fun QuotiCaptureScreen(
                 QuotiShareState.Empty -> EmptyCaptureState()
                 is QuotiShareState.Loading -> LoadingCaptureState()
                 is QuotiShareState.Ready -> {
-                    PreviewFrame(
-                        post = shareState.draft.post.withQuotedPostVisibility(settings.quotedPostVisible),
-                        cardTone = settings.cardTone,
-                        contentMode = settings.contentMode,
-                        onOpenMedia = onOpenMedia,
-                    )
+                    if (carouselSlides.size > 1) {
+                        val pagerState =
+                            rememberPagerState(
+                                initialPage = activeSlideIndex.coerceIn(0, carouselSlides.lastIndex),
+                                pageCount = { carouselSlides.size },
+                            )
+                        LaunchedEffect(pagerState.currentPage) {
+                            if (pagerState.currentPage != activeSlideIndex) {
+                                onActiveSlideIndexChange(pagerState.currentPage)
+                            }
+                        }
+                        LaunchedEffect(activeSlideIndex, carouselSlides.size) {
+                            val targetPage = activeSlideIndex.coerceIn(0, carouselSlides.lastIndex)
+                            if (pagerState.currentPage != targetPage) {
+                                pagerState.animateScrollToPage(targetPage)
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            HorizontalPager(
+                                state = pagerState,
+                                pageSpacing = 12.dp,
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { page ->
+                                val slide = carouselSlides[page]
+                                PreviewFrame(
+                                    post = slide.post,
+                                    cardTone = settings.cardTone,
+                                    contentMode = settings.contentMode,
+                                    pageLabel = slide.pageLabel,
+                                    onOpenMedia = onOpenMedia,
+                                )
+                            }
+                            CarouselPageIndicator(
+                                currentIndex = pagerState.currentPage,
+                                totalCount = carouselSlides.size,
+                            )
+                        }
+                    } else {
+                        PreviewFrame(
+                            post = shareState.draft.post.withQuotedPostVisibility(settings.quotedPostVisible),
+                            cardTone = settings.cardTone,
+                            contentMode = settings.contentMode,
+                            onOpenMedia = onOpenMedia,
+                        )
+                    }
                     ExpressiveChoiceGroup(
                         value = settings.cardTone,
                         options =
@@ -1200,6 +1354,20 @@ private fun QuotiCaptureScreen(
                                     SegmentOption(true, stringResource(R.string.segment_with_quote)),
                                 ),
                             onValueChange = onQuotedPostVisibleChange,
+                        )
+                    }
+                    if (eligibleCarouselCount > 1) {
+                        ExpressiveChoiceGroup(
+                            value = carouselEnabled,
+                            options =
+                                listOf(
+                                    SegmentOption(false, stringResource(R.string.segment_single_card)),
+                                    SegmentOption(
+                                        true,
+                                        stringResource(R.string.segment_carousel_count, eligibleCarouselCount),
+                                    ),
+                                ),
+                            onValueChange = onCarouselEnabledChange,
                         )
                     }
                 }
@@ -2942,7 +3110,53 @@ private fun Header(
 }
 
 @Composable
+private fun CarouselPageIndicator(
+    currentIndex: Int,
+    totalCount: Int,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            repeat(totalCount) { index ->
+                val isSelected = index == currentIndex
+                val dotWidth by animateDpAsState(
+                    targetValue = if (isSelected) 18.dp else 7.dp,
+                    animationSpec = tween(180),
+                    label = "carouselDotWidth",
+                )
+                Box(
+                    modifier =
+                        Modifier
+                            .width(dotWidth)
+                            .height(7.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isSelected) {
+                                    MaterialTheme.colorScheme.onBackground
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
+                                },
+                            ),
+                )
+            }
+        }
+        Text(
+            text = "${currentIndex + 1} / $totalCount",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
 private fun PreviewFrame(
+    pageLabel: String? = null,
     post: QuotiPost,
     cardTone: CardTone,
     contentMode: CardContentMode,
@@ -2956,6 +3170,7 @@ private fun PreviewFrame(
     ) {
         Box(modifier = Modifier.padding(8.dp)) {
             QuotiCardPreview(
+                pageLabel = pageLabel,
                 post = post,
                 cardTone = cardTone,
                 contentMode = contentMode,
@@ -2967,6 +3182,7 @@ private fun PreviewFrame(
 
 @Composable
 private fun QuotiCardPreview(
+    pageLabel: String? = null,
     post: QuotiPost,
     cardTone: CardTone,
     contentMode: CardContentMode,
@@ -3066,6 +3282,13 @@ private fun QuotiCardPreview(
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
+                pageLabel?.takeIf { it.isNotBlank() }?.let { label ->
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = mutedColor,
+                    )
+                }
                 Text(
                     text = stringResource(R.string.app_name),
                     style = MaterialTheme.typography.titleMediumEmphasized,
@@ -3210,18 +3433,19 @@ private fun RelatedPostBlock(
                 color = mutedColor,
             )
         }
+        val formattedRelatedContent = remember(relatedPost.content) { formatRelatedPostContent(relatedPost.content) }
         if (showMedia && relatedPost.media.isNotEmpty()) {
-            if (relatedPost.content.isNotBlank()) {
+            if (formattedRelatedContent.isNotBlank()) {
                 Text(
-                    text = relatedPost.content,
+                    text = formattedRelatedContent,
                     maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                     style =
                         MaterialTheme.typography.bodyLarge.copy(
-                            fontSize = 15.sp,
-                            lineHeight = 21.sp,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
                         ),
-                    color = contentColor,
+                    color = contentColor.copy(alpha = 0.85f),
                 )
             }
             RemoteMedia(
@@ -3235,11 +3459,17 @@ private fun RelatedPostBlock(
                         .fillMaxWidth()
                         .height(148.dp),
             )
-        } else if (relatedPost.content.isNotBlank()) {
+        } else if (formattedRelatedContent.isNotBlank()) {
             Text(
-                text = relatedPost.content,
-                style = MaterialTheme.typography.bodyLarge,
-                color = contentColor,
+                text = formattedRelatedContent,
+                maxLines = 12,
+                overflow = TextOverflow.Ellipsis,
+                style =
+                    MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    ),
+                color = contentColor.copy(alpha = 0.85f),
             )
         }
     }
@@ -4048,6 +4278,9 @@ private fun MediaPlaceholder(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun QuotiActionToolbar(
+    slideIndex: Int = 0,
+    slideCount: Int = 1,
+    onDownloadAllPngs: () -> Unit = {},
     post: QuotiPost,
     sourceActionsEnabled: Boolean,
     onCopyImage: () -> Unit,
@@ -4065,12 +4298,36 @@ private fun QuotiActionToolbar(
     val menuContainerColor = Color(0xFF744632)
     val menuContentColor = Color(0xFFFFFAF2)
     val menuScrimColor = Color(0xFF241F1A).copy(alpha = 0.44f)
+    val isCarousel = slideCount > 1
+    val currentSlideNumber = (slideIndex + 1).coerceIn(1, slideCount.coerceAtLeast(1))
+    val copyLabel =
+        if (isCarousel) {
+            stringResource(R.string.action_copy_card_slide, currentSlideNumber, slideCount)
+        } else {
+            stringResource(R.string.action_copy_image)
+        }
+    val downloadLabel =
+        if (isCarousel) {
+            stringResource(R.string.action_download_card_slide, currentSlideNumber, slideCount)
+        } else {
+            stringResource(R.string.action_download_png)
+        }
+    val downloadAllLabel = stringResource(R.string.action_download_all_cards, slideCount)
+    val shareLabel =
+        if (isCarousel) {
+            stringResource(R.string.action_share_card_slide, currentSlideNumber, slideCount)
+        } else {
+            stringResource(R.string.action_share_image)
+        }
+    val downloadVideoLabel = stringResource(R.string.action_download_video)
+    val openSourceLabel = stringResource(R.string.action_open_source)
+    val clearPostLabel = stringResource(R.string.action_clear_post)
     val actions =
         buildList {
             if (hasVideo) {
                 add(
                     QuotiFabMenuAction(
-                        labelResId = R.string.action_download_video,
+                        label = downloadVideoLabel,
                         icon = Icons.Outlined.Download,
                         onClick = onDownloadVideo,
                     ),
@@ -4078,21 +4335,30 @@ private fun QuotiActionToolbar(
             }
             add(
                 QuotiFabMenuAction(
-                    labelResId = R.string.action_copy_image,
+                    label = copyLabel,
                     icon = Icons.Outlined.ContentCopy,
                     onClick = onCopyImage,
                 ),
             )
             add(
                 QuotiFabMenuAction(
-                    labelResId = R.string.action_download_png,
+                    label = downloadLabel,
                     icon = Icons.Outlined.Download,
                     onClick = onDownloadPng,
                 ),
             )
+            if (isCarousel) {
+                add(
+                    QuotiFabMenuAction(
+                        label = downloadAllLabel,
+                        icon = Icons.Outlined.PhotoLibrary,
+                        onClick = onDownloadAllPngs,
+                    ),
+                )
+            }
             add(
                 QuotiFabMenuAction(
-                    labelResId = R.string.action_share_image,
+                    label = shareLabel,
                     icon = Icons.Outlined.Share,
                     onClick = onShareImage,
                 ),
@@ -4100,7 +4366,7 @@ private fun QuotiActionToolbar(
             if (hasSourceActions) {
                 add(
                     QuotiFabMenuAction(
-                        labelResId = R.string.action_open_source,
+                        label = openSourceLabel,
                         icon = Icons.AutoMirrored.Outlined.OpenInNew,
                         onClick = onOpenSource,
                     ),
@@ -4108,7 +4374,7 @@ private fun QuotiActionToolbar(
             }
             add(
                 QuotiFabMenuAction(
-                    labelResId = R.string.action_clear_post,
+                    label = clearPostLabel,
                     icon = Icons.Outlined.Delete,
                     onClick = onClear,
                 ),
@@ -4184,7 +4450,7 @@ private fun QuotiActionToolbar(
                         setExpandedWithHaptic(false)
                         action.onClick()
                     },
-                    text = { Text(stringResource(action.labelResId)) },
+                    text = { Text(action.label) },
                     icon = {
                         Icon(
                             imageVector = action.icon,
@@ -4200,7 +4466,7 @@ private fun QuotiActionToolbar(
 }
 
 private data class QuotiFabMenuAction(
-    @param:StringRes val labelResId: Int,
+    val label: String,
     val icon: ImageVector,
     val onClick: () -> Unit,
 )
@@ -4291,6 +4557,7 @@ private data class SegmentOption<T>(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsSheet(
+    onCarouselSplitChange: (Boolean) -> Unit,
     settings: QuotiUiSettings,
     onSourceActionsChange: (Boolean) -> Unit,
     onReset: () -> Unit,
@@ -4322,6 +4589,21 @@ private fun SettingsSheet(
                                 hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
                             }
                             onSourceActionsChange(checked)
+                        },
+                    )
+                },
+            )
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_carousel_split_title)) },
+                supportingContent = { Text(stringResource(R.string.settings_carousel_split_supporting)) },
+                trailingContent = {
+                    Switch(
+                        checked = settings.carouselSplitEnabled,
+                        onCheckedChange = { checked ->
+                            if (checked != settings.carouselSplitEnabled) {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                            onCarouselSplitChange(checked)
                         },
                     )
                 },
@@ -4583,6 +4865,8 @@ private fun calculateBitmapSampleSize(
 }
 
 private suspend fun copyCardImage(
+    pageLabel: String? = null,
+    slideNumber: Int? = null,
     context: Context,
     clipboard: ClipboardManager,
     post: QuotiPost,
@@ -4594,6 +4878,8 @@ private suspend fun copyCardImage(
             post = post,
             cardTone = settings.cardTone,
             contentMode = settings.contentMode,
+            pageLabel = pageLabel,
+            slideNumber = slideNumber,
         )
     val clipData = ClipData.newUri(context.contentResolver, context.getString(R.string.clip_label_card_image), uri)
     post.sourceUrl?.let { sourceUrl ->
@@ -4603,6 +4889,8 @@ private suspend fun copyCardImage(
 }
 
 private suspend fun shareCardImage(
+    pageLabel: String? = null,
+    slideNumber: Int? = null,
     context: Context,
     post: QuotiPost,
     settings: QuotiUiSettings,
@@ -4613,6 +4901,8 @@ private suspend fun shareCardImage(
             post = post,
             cardTone = settings.cardTone,
             contentMode = settings.contentMode,
+            pageLabel = pageLabel,
+            slideNumber = slideNumber,
         )
     val clipData = ClipData.newUri(context.contentResolver, context.getString(R.string.clip_label_card_image), uri)
     val shareIntent =

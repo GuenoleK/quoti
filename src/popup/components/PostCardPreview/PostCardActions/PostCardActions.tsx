@@ -13,10 +13,13 @@ type PostCardActionsProps = {
   downloadProgressLabel?: string;
   downloadMode: "image" | "video";
   isBusy: boolean;
+  slideLabel?: string;
+  totalSlides?: number;
   onCopyImage: () => void;
   onCopySource: () => void;
   onCopyText: () => void;
   onDownload: () => void;
+  onDownloadAll?: () => void;
   onOpenSource: () => void;
   onRefresh: () => void;
 };
@@ -29,23 +32,30 @@ export function PostCardActions({
   downloadProgressLabel,
   downloadMode,
   isBusy,
+  slideLabel,
+  totalSlides = 1,
   onCopyImage,
   onCopySource,
   onCopyText,
   onDownload,
+  onDownloadAll,
   onOpenSource,
   onRefresh
 }: PostCardActionsProps) {
-  const copyImageLabel = getActionLabel("copy-image", busyAction, actionFeedback, "Copy image");
+  const defaultCopyLabel = slideLabel ? `Copy card ${slideLabel}` : "Copy image";
+  const defaultDownloadLabel =
+    downloadMode === "video" ? "Download video" : slideLabel ? `Download ${slideLabel}` : "Download PNG";
+  const copyImageLabel = getActionLabel("copy-image", busyAction, actionFeedback, defaultCopyLabel);
   const copySourceLabel = getActionLabel("copy-source", busyAction, actionFeedback, "Copy source");
   const downloadLabel = getActionLabel(
     "download",
     busyAction,
     actionFeedback,
-    downloadMode === "video" ? "Download video" : "Download PNG",
+    defaultDownloadLabel,
     downloadMode,
     downloadProgressLabel
   );
+  const downloadAllLabel = getActionLabel("download-all", busyAction, actionFeedback, `Download all (${totalSlides})`);
   const copyTextLabel = getActionLabel("copy-text", busyAction, actionFeedback, "Copy text");
   const isVideoDownload = downloadMode === "video";
   const downloadProgressStyle = getDownloadProgressStyle(isVideoDownload, busyAction, downloadProgress);
@@ -71,7 +81,7 @@ export function PostCardActions({
           disabled={isBusy}
           onClick={onCopyImage}
           type="button"
-          title="Copy image"
+          title={defaultCopyLabel}
         >
           <ImageDown size={16} aria-hidden="true" />
           <span>{copyImageLabel}</span>
@@ -84,7 +94,7 @@ export function PostCardActions({
           disabled={isBusy}
           onClick={onCopyImage}
           type="button"
-          title="Copy image"
+          title={defaultCopyLabel}
         >
           <ImageDown size={16} aria-hidden="true" />
           <span>{copyImageLabel}</span>
@@ -111,6 +121,19 @@ export function PostCardActions({
         <Copy size={16} aria-hidden="true" />
         <span>{copyTextLabel}</span>
       </button>
+
+      {totalSlides > 1 && onDownloadAll ? (
+        <button
+          className={`post-card-actions__button${getActionClassName("download-all", actionFeedback)}`}
+          disabled={isBusy}
+          onClick={onDownloadAll}
+          type="button"
+          title={`Download all ${totalSlides} cards`}
+        >
+          <Download size={16} aria-hidden="true" />
+          <span>{downloadAllLabel}</span>
+        </button>
+      ) : null}
 
       <div className="post-card-actions__source-row">
         <button
@@ -159,6 +182,10 @@ function getActionLabel(
   progressLabel?: string
 ): string {
   if (busyAction === action) {
+    if (action === "download-all") {
+      return "Exporting cards...";
+    }
+
     return action === "download" ? progressLabel ?? "Preparing..." : "Copying...";
   }
 
@@ -171,11 +198,15 @@ function getActionLabel(
       return "Source copied";
     }
 
+    if (action === "download-all") {
+      return "All PNGs ready";
+    }
+
     return action === "download" ? (downloadMode === "video" ? "Video ready" : "PNG ready") : "Text copied";
   }
 
   if (feedback?.action === action && feedback.status === "error") {
-    return action === "copy-image" ? "Copy failed" : action === "download" ? "Export failed" : "Copy failed";
+    return action === "copy-image" ? "Copy failed" : action === "download" || action === "download-all" ? "Export failed" : "Copy failed";
   }
 
   return fallback;

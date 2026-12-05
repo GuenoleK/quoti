@@ -16,8 +16,10 @@ import { downloadBlob } from "../shared/utils/video-export.util";
 import type { VideoRenderProgress } from "../rendering/video/video-render.types";
 import { EmptyState } from "./components/EmptyState/EmptyState";
 import { GalleryView } from "./components/GalleryView/GalleryView";
+import { CardCarouselToggle } from "./components/CardCarouselToggle/CardCarouselToggle";
 import { CardContentToggle } from "./components/CardContentToggle/CardContentToggle";
 import { CardRelatedToggle } from "./components/CardRelatedToggle/CardRelatedToggle";
+import { buildPostCarouselSlides } from "../shared/utils/card-carousel.util";
 import { CardThemeToggle } from "./components/CardThemeToggle/CardThemeToggle";
 import { PostCardActions } from "./components/PostCardPreview/PostCardActions/PostCardActions";
 import { PostCardPreview } from "./components/PostCardPreview/PostCardPreview";
@@ -44,6 +46,7 @@ let videoRenderControllerPromise: Promise<VideoRenderController> | null = null;
 
 export function Popup() {
   const exportRef = useRef<HTMLDivElement>(null);
+  const carouselExportRefs = useRef<Array<HTMLDivElement | null>>([]);
   const contentModeOverrideRef = useRef<CardContentMode | null>(null);
   const isMountedRef = useRef(true);
   const mediaRecoveryPostKeyRef = useRef<string | null>(null);
@@ -62,6 +65,8 @@ export function Popup() {
   const [actionFeedback, setActionFeedback] = useState<{ action: string; status: "success" | "error" } | null>(null);
   const [contentMode, setContentMode] = useState<CardContentMode>(defaultQuotiSettings.cardContentMode);
   const [quotedPostVisible, setQuotedPostVisible] = useState(true);
+  const [carouselEnabled, setCarouselEnabled] = useState(defaultQuotiSettings.carouselSplitEnabled);
+  const [activeSlideIndex, setActiveSlideIndex] = useState(0);
   const [cardTheme, setCardTheme] = useState<CardTheme>(defaultQuotiSettings.cardTheme);
   const [settings, setSettings] = useState<QuotiSettings>(defaultQuotiSettings);
   const [settingsStatus, setSettingsStatus] = useState("Saved automatically.");
@@ -140,7 +145,14 @@ export function Popup() {
 
   useEffect(() => {
     setQuotedPostVisible(true);
+    setCarouselEnabled(settingsRef.current.carouselSplitEnabled);
+    setActiveSlideIndex(0);
   }, [capture.post?.id]);
+
+  useEffect(() => {
+    setCarouselEnabled(settings.carouselSplitEnabled);
+    setActiveSlideIndex(0);
+  }, [settings.carouselSplitEnabled]);
 
   useEffect(() => {
     const preferredMode = contentModeOverrideRef.current ?? settings.cardContentMode;
@@ -496,7 +508,7 @@ export function Popup() {
 
     void runAction("download", async () => {
       const post = displayedPost;
-      const videoMedia = contentMode === "with-media" ? getPrimaryVideo(post) : undefined;
+      const videoMedia = contentMode === "with-media" && activePreviewPost ? getPrimaryVideo(activePreviewPost) : undefined;
 
       if (videoMedia) {
         const templateNode = videoExportRef.current ?? exportRef.current;
@@ -525,8 +537,27 @@ export function Popup() {
       }
 
       const blob = await exportNodeToPngBlob(exportRef.current as HTMLElement);
-      downloadBlob(blob, createPostFilename(post, "png"));
+      downloadBlob(blob, createPostFilename(post, "png", isCarouselActive ? clampedSlideIndex : undefined));
       setVideoRenderProgress(null);
+    });
+  };
+
+  const handleDownloadAllSlides = () => {
+    if (!displayedPost || carouselSlides.length <= 1) {
+      return;
+    }
+
+    void runAction("download-all", async () => {
+      for (let index = 0; index < carouselSlides.length; index += 1) {
+        const node = carouselExportRefs.current[index];
+        if (!node) {
+          throw new Error("Carousel export templates are not ready yet. Please retry.");
+        }
+
+        const blob = await exportNodeToPngBlob(node);
+        downloadBlob(blob, createPostFilename(displayedPost, "png", index));
+        await wait(120);
+      }
     });
   };
 
@@ -714,6 +745,13 @@ export function Popup() {
       ? capture.post
       : { ...capture.post, relatedPost: undefined }
     : null;
+  const eligibleCarouselCount = displayedPost ? buildPostCarouselSlides(displayedPost, true).length : 1;
+  const carouselSlides = displayedPost ? buildPostCarouselSlides(displayedPost, carouselEnabled) : [];
+  const isCarouselActive = carouselSlides.length > 1;
+  const clampedSlideIndex = isCarouselActive ? Math.min(activeSlideIndex, carouselSlides.length - 1) : 0;
+  const activeSlide = carouselSlides[clampedSlideIndex];
+  const activePreviewPost = activeSlide?.post ?? displayedPost;
+  const activeSlideLabel = isCarouselActive ? `${clampedSlideIndex + 1}/${carouselSlides.length}` : undefined;
   const headerTitle = isSettingsView ? "Settings" : "Quoti";
   const headerSubtitle = isSettingsView ? "Tune capture and export." : "Capture the post. Keep the context.";
   const statusNotice =
@@ -781,7 +819,16 @@ export function Popup() {
         />
       ) : displayedPost && capture.post ? (
         <div className="popup__content">
-          <PostCardPreview post={displayedPost} contentMode={contentMode} cardTheme={cardTheme} exportRef={exportRef} />
+          <PostCardPreview
+            post={activePreviewPost ?? displayedPost}
+            contentMode={contentMode}
+            cardTheme={cardTheme}
+            exportRef={exportRef}
+            pageLabel={activeSlide?.pageLabel}
+            slideIndex={clampedSlideIndex}
+            slideCount={carouselSlides.length}
+            onSelectSlide={setActiveSlideIndex}
+          />
           <div className="popup__toggles">
             <CardThemeToggle value={cardTheme} onChange={handleCardThemeChange} />
             <CardContentToggle
@@ -792,6 +839,16 @@ export function Popup() {
             {capture.post.relatedPost ? (
               <CardRelatedToggle value={quotedPostVisible} onChange={setQuotedPostVisible} />
             ) : null}
+            {eligibleCarouselCount > 1 ? (
+              <CardCarouselToggle
+                slideCount={eligibleCarouselCount}
+                value={carouselEnabled}
+                onChange={(nextEnabled) => {
+                  setCarouselEnabled(nextEnabled);
+                  setActiveSlideIndex(0);
+                }}
+              />
+            ) : null}
           </div>
           <PostCardActions
             actionFeedback={actionFeedback}
@@ -799,7 +856,10 @@ export function Popup() {
             canOpenSource={Boolean(displayedPost.sourceUrl)}
             downloadProgress={getVideoRenderProgressValue(videoRenderProgress)}
             downloadProgressLabel={getVideoRenderProgressLabel(videoRenderProgress)}
-            downloadMode={contentMode === "with-media" && getPrimaryVideo(displayedPost) ? "video" : "image"}
+            downloadMode={contentMode === "with-media" && activePreviewPost && getPrimaryVideo(activePreviewPost) ? "video" : "image"}
+            slideLabel={activeSlideLabel}
+            totalSlides={carouselSlides.length}
+            onDownloadAll={isCarouselActive ? handleDownloadAllSlides : undefined}
             isBusy={isBusy}
             onCopyImage={handleCopyImage}
             onCopySource={handleCopySource}
@@ -822,6 +882,22 @@ export function Popup() {
       {isCaptureView && displayedPost && getPrimaryVideo(displayedPost) ? (
         <div className="popup__video-export-host" aria-hidden="true">
           <PostCardPreview post={displayedPost} contentMode="with-media" cardTheme={cardTheme} exportRef={videoExportRef} />
+        </div>
+      ) : null}
+      {isCaptureView && isCarouselActive ? (
+        <div className="popup__video-export-host" aria-hidden="true">
+          {carouselSlides.map((slide) => (
+            <PostCardPreview
+              key={slide.index}
+              post={slide.post}
+              contentMode={contentMode}
+              cardTheme={cardTheme}
+              pageLabel={slide.pageLabel}
+              exportRef={(node) => {
+                carouselExportRefs.current[slide.index] = node;
+              }}
+            />
+          ))}
         </div>
       ) : null}
     </main>
@@ -948,6 +1024,21 @@ function PopupSettings({
             className="popup-settings__switch-input"
             checked={settings.inlineButtonEnabled}
             onChange={(event) => onChange("inlineButtonEnabled", event.target.checked)}
+            type="checkbox"
+          />
+          <span className="popup-settings__switch-control" aria-hidden="true">
+            <span className="popup-settings__switch-thumb" />
+          </span>
+        </label>
+        <label className="popup-settings__switch-row">
+          <span>
+            <span className="popup-settings__label">Split long posts into carousel</span>
+            <span className="popup-settings__description">Split very long posts into balanced cards you can copy or export one by one.</span>
+          </span>
+          <input
+            className="popup-settings__switch-input"
+            checked={settings.carouselSplitEnabled}
+            onChange={(event) => onChange("carouselSplitEnabled", event.target.checked)}
             type="checkbox"
           />
           <span className="popup-settings__switch-control" aria-hidden="true">

@@ -8,11 +8,12 @@ export function formatPostAsText(post: ExtractedPost): string {
   return `${post.authorName}${handle}\n\n${post.content}${relatedPost}${source}`;
 }
 
-export function createPostFilename(post: ExtractedPost, extension = "png"): string {
+export function createPostFilename(post: ExtractedPost, extension = "png", slideIndex?: number): string {
   const author = sanitizeFilename(post.authorHandle || post.authorName || "post");
   const date = new Date().toISOString().slice(0, 10);
+  const suffix = typeof slideIndex === "number" ? `-${slideIndex + 1}` : "";
 
-  return `quoti-${author}-${date}.${extension}`;
+  return `quoti-${author}-${date}${suffix}.${extension}`;
 }
 
 function sanitizeFilename(value: string): string {

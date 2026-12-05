@@ -46,6 +46,7 @@ import com.quoti.android.core.model.PostMedia
 import com.quoti.android.core.model.QuotiPost
 import com.quoti.android.core.model.RelatedPost
 import com.quoti.android.core.model.SocialPlatform
+import com.quoti.android.core.model.formatRelatedPostContent
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -142,9 +143,11 @@ object QuotiCardExporter {
         post: QuotiPost,
         cardTone: CardTone,
         contentMode: CardContentMode,
+        pageLabel: String? = null,
+        slideNumber: Int? = null,
     ): Uri {
-        val bitmap = renderCardBitmap(post, cardTone, contentMode)
-        val fileName = quotiCardFileName(post.id)
+        val bitmap = renderCardBitmap(post, cardTone, contentMode, pageLabel = pageLabel)
+        val fileName = quotiCardFileName(post.id, slideNumber = slideNumber)
 
         return try {
             withContext(Dispatchers.IO) {
@@ -174,9 +177,11 @@ object QuotiCardExporter {
         post: QuotiPost,
         cardTone: CardTone,
         contentMode: CardContentMode,
+        pageLabel: String? = null,
+        slideNumber: Int? = null,
     ): Uri {
-        val bitmap = renderCardBitmap(post, cardTone, contentMode)
-        val fileName = quotiCardFileName(post.id)
+        val bitmap = renderCardBitmap(post, cardTone, contentMode, pageLabel = pageLabel)
+        val fileName = quotiCardFileName(post.id, slideNumber = slideNumber)
 
         return try {
             withContext(Dispatchers.IO) {
@@ -263,6 +268,7 @@ object QuotiCardExporter {
         post: QuotiPost,
         cardTone: CardTone,
         contentMode: CardContentMode,
+        pageLabel: String? = null,
     ): Bitmap {
         val mediaBitmaps =
             if (contentMode == CardContentMode.WithMedia) {
@@ -287,6 +293,7 @@ object QuotiCardExporter {
                     contentMode = contentMode,
                     mediaBitmaps = mediaBitmaps,
                     avatarBitmaps = avatarBitmaps,
+                    pageLabel = pageLabel,
                 )
             }
         } finally {
@@ -2342,9 +2349,10 @@ private object QuotiCardBitmapRenderer {
         contentMode: CardContentMode,
         mediaBitmaps: ExportMediaBitmaps,
         avatarBitmaps: ExportAvatarBitmaps,
+        pageLabel: String? = null,
     ): Bitmap {
         val palette = RenderPalette.from(cardTone)
-        val measure = measure(post, palette, contentMode, mediaBitmaps, avatarBitmaps)
+        val measure = measure(post, palette, contentMode, mediaBitmaps, avatarBitmaps, pageLabel = pageLabel)
         val bitmap = Bitmap.createBitmap(ExportBitmapWidth, measure.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
 
@@ -2515,6 +2523,7 @@ private object QuotiCardBitmapRenderer {
         contentMode: CardContentMode,
         mediaBitmaps: ExportMediaBitmaps,
         avatarBitmaps: ExportAvatarBitmaps,
+        pageLabel: String? = null,
     ): MeasuredCard {
         val contentWidth = ExportBitmapWidth - (CardPadding * 2).roundToInt()
         val authorAvatarSlot = if (avatarBitmaps.author != null) AuthorAvatarSize + AvatarGap else 0f
@@ -2550,10 +2559,10 @@ private object QuotiCardBitmapRenderer {
                     ),
                 contentLayout =
                     textLayout(
-                        text = relatedPost.content,
-                        paint = textPaint(palette.textPrimary, 32f, Typeface.SERIF),
+                        text = formatRelatedPostContent(relatedPost.content),
+                        paint = textPaint(withAlpha(palette.textPrimary, 0.86f), 28f, Typeface.SERIF),
                         width = relatedContentWidth,
-                        maxLines = if (hasRelatedMedia) 4 else Int.MAX_VALUE,
+                        maxLines = if (hasRelatedMedia) 4 else 12,
                     ),
                 mediaHeight = relatedMediaHeight,
             )
@@ -2578,6 +2587,16 @@ private object QuotiCardBitmapRenderer {
                 width = authorWidth,
                 maxLines = 1,
             )
+        val pageLayout =
+            pageLabel?.takeIf { it.isNotBlank() }?.let { label ->
+                textLayout(
+                    text = label,
+                    paint = textPaint(palette.textSecondary, 30f, Typeface.SANS_SERIF, bold = true),
+                    width = 180,
+                    alignment = Layout.Alignment.ALIGN_OPPOSITE,
+                    maxLines = 1,
+                )
+            }
         val markLayout =
             textLayout(
                 text = "Quoti",
@@ -2622,6 +2641,7 @@ private object QuotiCardBitmapRenderer {
             authorNameVisible = authorNameText.isNotEmpty(),
             authorHandleLayout = authorHandleLayout,
             authorHandleVisible = authorHandleText.isNotEmpty(),
+            pageLayout = pageLayout,
             markLayout = markLayout,
             footerHeight = footerHeight,
             height = ceil(height).toInt(),
@@ -2794,10 +2814,19 @@ private object QuotiCardBitmapRenderer {
             rect = RectF(CardPadding + 20f, platformBadgeTop + 20f, CardPadding + 52f, platformBadgeTop + 52f),
             color = palette.textPrimary,
         )
+        val markX = ExportBitmapWidth - CardPadding - measure.markLayout.width
+        measure.pageLayout?.let { pageLayout ->
+            drawLayout(
+                canvas = canvas,
+                layout = pageLayout,
+                x = markX - pageLayout.width - 20f,
+                y = footerTop + ((measure.footerHeight - pageLayout.height) / 2f),
+            )
+        }
         drawLayout(
             canvas = canvas,
             layout = measure.markLayout,
-            x = ExportBitmapWidth - CardPadding - measure.markLayout.width,
+            x = markX,
             y = footerTop + ((measure.footerHeight - measure.markLayout.height) / 2f),
         )
     }
@@ -3233,6 +3262,7 @@ private data class MeasuredCard(
     val authorNameVisible: Boolean,
     val authorHandleLayout: StaticLayout,
     val authorHandleVisible: Boolean,
+    val pageLayout: StaticLayout?,
     val markLayout: StaticLayout,
     val footerHeight: Float,
     val height: Int,
@@ -4509,6 +4539,7 @@ private fun formatDate(value: String): String {
 internal fun quotiCardFileName(
     postId: String,
     timestampMillis: Long = System.currentTimeMillis(),
+    slideNumber: Int? = null,
 ): String {
     val safeId =
         postId
@@ -4516,8 +4547,9 @@ internal fun quotiCardFileName(
             .filter { it.isLetterOrDigit() || it == '-' || it == '_' }
             .take(40)
             .ifBlank { "card" }
+    val slideSuffix = slideNumber?.let { number -> "-$number" }.orEmpty()
 
-    return "quoti-$safeId-$timestampMillis.png"
+    return "quoti-$safeId-$timestampMillis$slideSuffix.png"
 }
 
 internal fun quotiVideoFileName(

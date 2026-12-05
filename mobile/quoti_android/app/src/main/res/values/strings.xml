@@ -16,12 +16,18 @@
     <string name="segment_with_media">With media</string>
     <string name="segment_main_only">Main only</string>
     <string name="segment_with_quote">With quote</string>
+    <string name="segment_single_card">Single card</string>
+    <string name="segment_carousel_count">Carousel (%1$d)</string>
 
     <string name="action_more_actions">More actions</string>
     <string name="action_download_video">Download video</string>
     <string name="action_copy_image">Copy image</string>
+    <string name="action_copy_card_slide">Copy card %1$d/%2$d</string>
     <string name="action_download_png">Download PNG</string>
+    <string name="action_download_card_slide">Download %1$d/%2$d</string>
+    <string name="action_download_all_cards">Download all (%1$d)</string>
     <string name="action_share_image">Share image</string>
+    <string name="action_share_card_slide">Share card %1$d/%2$d</string>
     <string name="action_open_source">Open source</string>
     <string name="action_clear_post">Clear post</string>
     <string name="action_cancel">Cancel</string>
@@ -91,6 +97,7 @@
     <string name="export_image_ready">Image ready</string>
     <string name="export_video_ready">Video ready</string>
     <string name="export_image_saved">PNG saved to Pictures/Quoti</string>
+    <string name="export_carousel_saved">%1$d PNGs saved to Pictures/Quoti</string>
     <string name="export_video_saved">Video saved to Movies/Quoti</string>
     <string name="export_image_open_failed">Unable to open image</string>
     <string name="export_video_open_failed">Unable to open video</string>
@@ -100,6 +107,8 @@
     <string name="settings_title">Settings</string>
     <string name="settings_source_actions_title">Source actions</string>
     <string name="settings_source_actions_supporting">Show copy source and open source controls.</string>
+    <string name="settings_carousel_split_title">Long post carousel</string>
+    <string name="settings_carousel_split_supporting">Split very long posts into balanced cards you can copy or save individually.</string>
     <string name="settings_reset">Reset</string>
     <string name="settings_build">Build %1$s (%2$d)</string>
 

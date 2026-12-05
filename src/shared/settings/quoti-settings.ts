@@ -6,6 +6,7 @@ export type VideoRendererSetting = "auto" | "native" | "wasm-ffmpeg";
 export type QuotiSettings = {
   cardContentMode: CardContentMode;
   cardTheme: CardTheme;
+  carouselSplitEnabled: boolean;
   hoverCaptureEnabled: boolean;
   contextMenuEnabled: boolean;
   inlineButtonEnabled: boolean;
@@ -24,6 +25,7 @@ const inlineButtonPreferenceVersion = 1;
 export const defaultQuotiSettings: QuotiSettings = {
   cardContentMode: "with-media",
   cardTheme: "light",
+  carouselSplitEnabled: false,
   hoverCaptureEnabled: true,
   contextMenuEnabled: true,
   inlineButtonEnabled: true,
@@ -66,6 +68,7 @@ function normalizeQuotiSettings(settings: QuotiSettings, storedInlineButtonPrefe
     ...settings,
     cardContentMode: isCardContentMode(settings.cardContentMode) ? settings.cardContentMode : defaultQuotiSettings.cardContentMode,
     cardTheme: isCardTheme(settings.cardTheme) ? settings.cardTheme : defaultQuotiSettings.cardTheme,
+    carouselSplitEnabled: Boolean(settings.carouselSplitEnabled),
     inlineButtonEnabled: storedInlineButtonPreferenceVersion === inlineButtonPreferenceVersion ? Boolean(settings.inlineButtonEnabled) : defaultQuotiSettings.inlineButtonEnabled,
     videoQuality: isVideoQualitySetting(settings.videoQuality) ? settings.videoQuality : defaultQuotiSettings.videoQuality,
     videoRenderer: isVideoRendererSetting(settings.videoRenderer) ? settings.videoRenderer : defaultQuotiSettings.videoRenderer

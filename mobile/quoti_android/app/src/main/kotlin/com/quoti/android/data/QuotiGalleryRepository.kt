@@ -81,6 +81,17 @@ class QuotiGalleryRepository(
             .apply()
     }
 
+    fun loadCarouselSplitEnabled(): Boolean {
+        return preferences.getBoolean(KeyCarouselSplitEnabled, false)
+    }
+
+    fun saveCarouselSplitEnabled(enabled: Boolean) {
+        preferences
+            .edit()
+            .putBoolean(KeyCarouselSplitEnabled, enabled)
+            .apply()
+    }
+
     private fun clearLegacyFixtureSeedFlag() {
         if (preferences.contains(LegacyKeyFixturesSeeded)) {
             preferences.edit().remove(LegacyKeyFixturesSeeded).apply()
@@ -90,6 +101,7 @@ class QuotiGalleryRepository(
     private companion object {
         const val KeyPosts = "posts"
         const val KeyLayoutMode = "layout_mode"
+        const val KeyCarouselSplitEnabled = "carousel_split_enabled"
         const val LegacyKeyFixturesSeeded = "fixtures_seeded"
     }
 }

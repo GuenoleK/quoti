@@ -52,6 +52,8 @@ object QuotiExportWork {
         cardTone: CardTone,
         contentMode: CardContentMode,
         selectedVideoSourceId: String? = null,
+        pageLabel: String? = null,
+        slideNumber: Int? = null,
     ): UUID =
         withContext(Dispatchers.IO) {
             val applicationContext = context.applicationContext
@@ -71,6 +73,12 @@ object QuotiExportWork {
                 ).apply {
                     if (selectedVideoSourceId != null) {
                         add(InputSelectedVideoSourceId to selectedVideoSourceId)
+                    }
+                    if (pageLabel != null) {
+                        add(InputPageLabel to pageLabel)
+                    }
+                    if (slideNumber != null) {
+                        add(InputSlideNumber to slideNumber)
                     }
                 }
 
@@ -110,6 +118,8 @@ class QuotiExportWorker(
         val jsonFile = File(jsonPath)
         val notificationId = inputData.getInt(InputNotificationId, stableNotificationId(id.toString()))
         val selectedVideoSourceId = inputData.getString(InputSelectedVideoSourceId)
+        val pageLabel = inputData.getString(InputPageLabel)
+        val slideNumber = inputData.getInt(InputSlideNumber, -1).takeIf { value -> value > 0 }
         val outputMimeType = exportType.outputMimeType
 
         notifications.ensureChannel()
@@ -129,6 +139,8 @@ class QuotiExportWorker(
                             post = post,
                             cardTone = cardTone,
                             contentMode = contentMode,
+                            pageLabel = pageLabel,
+                            slideNumber = slideNumber,
                         )
                     }
 
@@ -362,3 +374,5 @@ private const val InputCardTone = "card_tone"
 private const val InputContentMode = "content_mode"
 private const val InputNotificationId = "notification_id"
 private const val InputSelectedVideoSourceId = "selected_video_source_id"
+private const val InputPageLabel = "page_label"
+private const val InputSlideNumber = "slide_number"

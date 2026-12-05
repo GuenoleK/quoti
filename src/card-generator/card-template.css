@@ -196,10 +196,10 @@
 .context-card__related-content {
   min-width: 0;
   margin: 0;
-  color: var(--card-color-text-primary);
+  color: color-mix(in srgb, var(--card-color-text-primary) 84%, var(--card-color-text-secondary));
   font-family: var(--font-family-serif);
-  font-size: clamp(var(--font-size-md), 2.4vw, var(--font-size-lg));
-  line-height: 1.46;
+  font-size: clamp(0.9375rem, 2.1vw, 1.03125rem);
+  line-height: 1.44;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   word-break: normal;
@@ -506,6 +506,20 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   transition: color var(--duration-slow) ease;
+}
+
+.context-card__footer-end {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-3);
+}
+
+.context-card__page-indicator {
+  color: var(--card-color-text-secondary);
+  font-family: var(--font-family-sans);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  font-variant-numeric: tabular-nums;
 }
 
 .context-card__mark {

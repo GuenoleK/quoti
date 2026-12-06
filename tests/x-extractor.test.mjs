@@ -430,3 +430,35 @@ test("extractXPostFromArticle rejects embedded comment with higher Snowflake ID 
   assert.equal(post.content, "Main tweet text");
   assert.equal(post.relatedPost, undefined);
 });
+
+test("disposeXPostExtractor and readContentScriptSettings do not throw when chrome.storage is undefined", async () => {
+  const lifecycle = loadFunctions(
+    "src/extension/content/x-post-extractor.ts",
+    ["disposeXPostExtractor", "readContentScriptSettings", "normalizeContentScriptSettings"],
+    {
+      exports: {},
+      chrome: {},
+      initialized: true,
+      hoveredArticle: null,
+      contextArticle: null,
+      pendingInlineInjection: false,
+      observer: null,
+      settingsStorageKey: "quoti-settings",
+      inlineButtonPreferenceVersion: 1,
+      defaultContentScriptSettings: { hoverCaptureEnabled: true, inlineButtonEnabled: true },
+      document: {
+        removeEventListener() {}
+      },
+      handleMouseOver() {},
+      handleContextMenu() {},
+      handleDocumentClick() {},
+      handleStorageChanged() {},
+      removeInlineButtons() {}
+    }
+  );
+
+  assert.doesNotThrow(() => lifecycle.disposeXPostExtractor());
+  const settings = await lifecycle.readContentScriptSettings();
+  assert.equal(settings.hoverCaptureEnabled, true);
+  assert.equal(settings.inlineButtonEnabled, true);
+});

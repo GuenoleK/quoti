@@ -11,31 +11,33 @@ declare global {
 if (!window.__quotiContentScriptLoaded) {
   window.__quotiContentScriptLoaded = true;
 
-  chrome.runtime.onMessage.addListener(
-    (message: QuotiMessage, _sender, sendResponse: (response: QuotiMessageResponse) => void) => {
-    if (message.type === "QUOTI_PING") {
-      sendResponse({ status: "ready" });
-      return false;
-    }
+  if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener(
+      (message: QuotiMessage, _sender, sendResponse: (response: QuotiMessageResponse) => void) => {
+        if (message.type === "QUOTI_PING") {
+          sendResponse({ status: "ready" });
+          return false;
+        }
 
-    if (message.type === "QUOTI_GET_SELECTED_POST") {
-      sendResponse(extractSelectedXPost(message.observedVideoUrls, message.expectedStatusUrl));
-      return false;
-    }
+        if (message.type === "QUOTI_GET_SELECTED_POST") {
+          sendResponse(extractSelectedXPost(message.observedVideoUrls, message.expectedStatusUrl));
+          return false;
+        }
 
-    if (message.type === "QUOTI_GET_CONTEXT_POST") {
-      sendResponse(extractContextXPost(message.observedVideoUrls));
-      return false;
-    }
+        if (message.type === "QUOTI_GET_CONTEXT_POST") {
+          sendResponse(extractContextXPost(message.observedVideoUrls));
+          return false;
+        }
 
-    if (message.type === "QUOTI_GET_INLINE_POST") {
-      sendResponse(extractInlineXPost(message.postId, message.observedVideoUrls));
-      return false;
-    }
+        if (message.type === "QUOTI_GET_INLINE_POST") {
+          sendResponse(extractInlineXPost(message.postId, message.observedVideoUrls));
+          return false;
+        }
 
-    return false;
+        return false;
+      }
+    );
   }
-  );
 
   initializeXPostExtractor();
 

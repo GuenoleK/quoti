@@ -111,7 +111,13 @@ export function disposeXPostExtractor(): void {
   document.removeEventListener("mouseover", handleMouseOver, true);
   document.removeEventListener("contextmenu", handleContextMenu, true);
   document.removeEventListener("click", handleDocumentClick, true);
-  chrome.storage.onChanged.removeListener(handleStorageChanged);
+  try {
+    if (typeof chrome !== "undefined") {
+      chrome.storage?.onChanged?.removeListener(handleStorageChanged);
+    }
+  } catch {
+    // Ignore invalidated extension context during page teardown.
+  }
   observer?.disconnect();
   observer = null;
 
@@ -215,7 +221,13 @@ async function initializeSettings(): Promise<void> {
   }
 
   updateInlineButtons();
-  chrome.storage.onChanged.addListener(handleStorageChanged);
+  try {
+    if (typeof chrome !== "undefined") {
+      chrome.storage?.onChanged?.addListener(handleStorageChanged);
+    }
+  } catch {
+    // Ignore invalidated extension context.
+  }
 }
 
 function handleStorageChanged(changes: Record<string, chrome.storage.StorageChange>, areaName: string): void {
@@ -228,10 +240,18 @@ function handleStorageChanged(changes: Record<string, chrome.storage.StorageChan
 }
 
 async function readContentScriptSettings(): Promise<ContentScriptSettings> {
-  const stored = await chrome.storage.sync.get(settingsStorageKey);
-  const storedSettings = stored[settingsStorageKey] as StoredContentScriptSettings | undefined;
+  try {
+    if (typeof chrome === "undefined" || !chrome.storage?.sync) {
+      return defaultContentScriptSettings;
+    }
 
-  return normalizeContentScriptSettings(storedSettings);
+    const stored = await chrome.storage.sync.get(settingsStorageKey);
+    const storedSettings = stored[settingsStorageKey] as StoredContentScriptSettings | undefined;
+
+    return normalizeContentScriptSettings(storedSettings);
+  } catch {
+    return defaultContentScriptSettings;
+  }
 }
 
 function normalizeContentScriptSettings(storedSettings: StoredContentScriptSettings | undefined): ContentScriptSettings {

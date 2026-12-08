@@ -179,12 +179,14 @@ const extractor = loadFunctions(
     "isLikelyAudioOnlySourceUrl",
     "isTwitterDashInitUrl",
     "isTwitterHlsInitUrl",
+    "isHlsMasterPlaylistPath",
     "isLikelyPlayableMp4",
     "extractTwitterVideoMediaId",
     "extractTwitterVideoSourceId",
     "isMatchingTwitterVideoSourceId",
     "filterVideoUrlsForPoster",
     "resolveScopedVideoUrls",
+    "getScopedVideoUrlsForMedia",
     "rememberLocalObservedVideoUrls",
     "readLocalObservedVideoUrls",
     "collectTwitterPostImageUrls",
@@ -461,4 +463,68 @@ test("disposeXPostExtractor and readContentScriptSettings do not throw when chro
   const settings = await lifecycle.readContentScriptSettings();
   assert.equal(settings.hoverCaptureEnabled, true);
   assert.equal(settings.inlineButtonEnabled, true);
+});
+
+test("extractXPostFromArticle resolves custom /media/ video poster via scopedVideoUrls without leaking tab-wide observedVideoUrls", () => {
+  const poster = new MockImage({ src: "https://pbs.twimg.com/media/HZAh0mLW4AAoS8L.jpg?format=jpg&name=small" });
+  const videoContainer = el("DIV", { "data-testid": "videoComponent" }, poster);
+  const article = el(
+    "ARTICLE",
+    {},
+    el("DIV", { "data-testid": "User-Name" }, span("Arsenal"), span("@Arsenal")),
+    el("A", { href: "/Arsenal/status/2130241083040747603" }, new MockTime({ dateTime: "2026-12-08T10:00:26Z" })),
+    el("DIV", { "data-testid": "tweetText" }, "Ready to leave a legacy."),
+    videoContainer
+  );
+
+  const foreignObserved = ["https://video.twimg.com/amplify_video/999999/vid/avc1/720x720/foreign.mp4"];
+  const unattributed = extractor.extractXPostFromArticle(article, foreignObserved);
+  assert.equal(unattributed.media.length, 1);
+  assert.equal(unattributed.media[0].type, "video");
+  assert.equal(unattributed.media[0].url, undefined);
+
+  const scoped = extractor.extractXPostFromArticle(article, foreignObserved, {
+    byPosterIdentity: {
+      HZAh0mLW4AAoS8L: [
+        "https://video.twimg.com/amplify_video/2130239183557894145/pl/SSkFI36oyBdSPyI4.m3u8?tag=29",
+        "https://video.twimg.com/amplify_video/2130239183557894145/vid/avc1/1080x1080/XTc_icj41rklLjQ1.mp4?tag=29"
+      ]
+    },
+    byStatusId: {}
+  });
+  assert.equal(scoped.media.length, 1);
+  assert.equal(
+    scoped.media[0].url,
+    "https://video.twimg.com/amplify_video/2130239183557894145/pl/SSkFI36oyBdSPyI4.m3u8?tag=29"
+  );
+  assert.equal(scoped.media[0].variants.length, 2);
+});
+
+test("rememberLocalObservedVideoUrls filters out non-video URLs and segment files", () => {
+  extractor.localObservedVideoUrls.length = 0;
+  extractor.rememberLocalObservedVideoUrls([
+    "https://pbs.twimg.com/media/HZAh0mLW4AAoS8L.jpg",
+    "https://video.twimg.com/amplify_video/2130239183557894145/vid/avc1/1080x1080/seg/0.m4s",
+    "https://video.twimg.com/amplify_video/2130239183557894145/vid/avc1/0/0/1080x1080/init.mp4",
+    "https://video.twimg.com/amplify_video/2130239183557894145/pl/SSkFI36oyBdSPyI4.m3u8?tag=29"
+  ]);
+
+  assert.deepEqual([...extractor.localObservedVideoUrls], [
+    "https://video.twimg.com/amplify_video/2130239183557894145/pl/SSkFI36oyBdSPyI4.m3u8?tag=29"
+  ]);
+});
+
+test("scoreVideoUrl ranks master HLS playlist above video-only variant HLS playlist", () => {
+  const master = extractor.scoreVideoUrl(
+    "https://video.twimg.com/amplify_video/2130239183557894145/pl/SSkFI36oyBdSPyI4.m3u8?tag=29"
+  );
+  const mp4 = extractor.scoreVideoUrl(
+    "https://video.twimg.com/amplify_video/2130239183557894145/vid/avc1/1080x1080/XTc_icj41rklLjQ1.mp4?tag=29"
+  );
+  const variant = extractor.scoreVideoUrl(
+    "https://video.twimg.com/amplify_video/2130239183557894145/pl/avc1/1080x1080/hSwdafLJ_ZWeRPHI.m3u8"
+  );
+
+  assert.ok(master > mp4);
+  assert.ok(mp4 > variant);
 });

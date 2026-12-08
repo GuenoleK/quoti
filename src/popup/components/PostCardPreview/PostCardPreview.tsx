@@ -779,6 +779,7 @@ function getPlayableVideoUrls(media: Extract<PostMedia, { type: "video" }>): str
       candidates
         .map(getPlayableVideoUrl)
         .filter((url): url is string => Boolean(url))
+        .filter((url) => !isVideoSegmentUrl(url) && !isLikelyAudioOnlySourceUrl(url))
         .filter((url) => isMatchingPosterMediaSource(media.posterUrl, url))
     )
   ].sort((a, b) => scorePlayableVideoUrl(b) - scorePlayableVideoUrl(a));
@@ -861,7 +862,7 @@ function extractTwitterVideoMediaId(value: string | undefined): string | undefin
   try {
     const pathname = new URL(value).pathname;
 
-    return /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/]+)\//.exec(pathname)?.[1];
+    return /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/.]+)(?:\/|\.)/.exec(pathname)?.[1];
   } catch {
     return undefined;
   }
@@ -871,28 +872,70 @@ function extractTwitterVideoSourceId(value: string): string | undefined {
   try {
     const pathname = new URL(value).pathname;
 
-    return /\/(?:ext_tw_video|amplify_video|tweet_video)\/([^/]+)\//.exec(pathname)?.[1];
+    return /\/(?:ext_tw_video|amplify_video|tweet_video)\/([^/.]+)(?:\/|\.)/.exec(pathname)?.[1];
   } catch {
     return undefined;
   }
 }
 
+function isVideoSegmentUrl(value: string): boolean {
+  try {
+    const pathname = new URL(value).pathname.toLowerCase();
+
+    return (
+      pathname.endsWith(".m4s") ||
+      pathname.endsWith(".ts") ||
+      pathname.includes("/seg/") ||
+      (pathname.endsWith(".mp4") && /\/(?:vid|aud)\/[^/]+\/0\/0\//.test(pathname)) ||
+      (pathname.endsWith(".mp4") && pathname.includes("/pl/") && /(?:^|\/)(?:init|map)\.mp4$/.test(pathname))
+    );
+  } catch {
+    return true;
+  }
+}
+
+function isLikelyAudioOnlySourceUrl(value: string): boolean {
+  try {
+    const pathname = new URL(value).pathname.toLowerCase();
+
+    return /(?:^|\/)(?:audio|aud|mp4a|aac)(?:[./_-]|\/|$)/.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isHlsMasterPlaylistPath(pathname: string): boolean {
+  return (
+    pathname.endsWith(".m3u8") &&
+    !/\/(\d{2,5})x(\d{2,5})(?:\/|$)/.test(pathname) &&
+    !/\/(?:avc1|hev1|hvc1|vp09|av01)(?:\/|$)/.test(pathname)
+  );
+}
+
 function scorePlayableVideoUrl(value: string): number {
   try {
     const pathname = new URL(value).pathname.toLowerCase();
+
+    if (isLikelyAudioOnlySourceUrl(value)) {
+      return -1;
+    }
+
     const resolution = /\/(\d{2,5})x(\d{2,5})(?:\/|$)/.exec(pathname);
     const pixels = resolution ? Number(resolution[1]) * Number(resolution[2]) : 0;
-    let score = pixels / 1000;
 
-    if (pathname.endsWith(".m3u8")) {
-      score += 160_000;
+    if (isHlsMasterPlaylistPath(pathname)) {
+      return 260_000;
     }
 
     if (pathname.endsWith(".mp4") && !pathname.includes("/pl/")) {
-      score += 120_000;
+      return 160_000 + pixels / 1000;
     }
 
-    return score;
+    if (pathname.endsWith(".m3u8")) {
+      return 80_000 + pixels / 1000;
+    }
+
+    return pixels / 1000;
   } catch {
     return 0;
   }

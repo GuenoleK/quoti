@@ -73,6 +73,8 @@
     "https://pbs.twimg.com/*",
     "https://abs.twimg.com/*",
     "https://video.twimg.com/*",
+    "https://cdn.syndication.twimg.com/*",
+    "https://api.fxtwitter.com/*",
     "https://*.fbcdn.net/*",
     "https://*.cdninstagram.com/*",
     "https://media.licdn.com/*",

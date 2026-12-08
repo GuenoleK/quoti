@@ -20,17 +20,17 @@ if (!window.__quotiContentScriptLoaded) {
         }
 
         if (message.type === "QUOTI_GET_SELECTED_POST") {
-          sendResponse(extractSelectedXPost(message.observedVideoUrls, message.expectedStatusUrl));
+          sendResponse(extractSelectedXPost(message.observedVideoUrls, message.expectedStatusUrl, message.scopedVideoUrls));
           return false;
         }
 
         if (message.type === "QUOTI_GET_CONTEXT_POST") {
-          sendResponse(extractContextXPost(message.observedVideoUrls));
+          sendResponse(extractContextXPost(message.observedVideoUrls, message.scopedVideoUrls));
           return false;
         }
 
         if (message.type === "QUOTI_GET_INLINE_POST") {
-          sendResponse(extractInlineXPost(message.postId, message.observedVideoUrls));
+          sendResponse(extractInlineXPost(message.postId, message.observedVideoUrls, message.scopedVideoUrls));
           return false;
         }
 

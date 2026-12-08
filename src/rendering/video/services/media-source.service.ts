@@ -153,22 +153,33 @@ function normalizeSourceUrl(source: string | undefined): string | undefined {
   }
 }
 
+function isHlsMasterPlaylistPath(pathname: string): boolean {
+  return (
+    pathname.endsWith(".m3u8") &&
+    !/\/(\d{2,5})x(\d{2,5})(?:\/|$)/.test(pathname) &&
+    !/\/(?:avc1|hev1|hvc1|vp09|av01)(?:\/|$)/.test(pathname)
+  );
+}
+
 function scoreVideoSourceUrl(value: string): number {
   try {
     const pathname = new URL(value).pathname.toLowerCase();
     const resolution = /\/(\d{2,5})x(\d{2,5})(?:\/|$)/.exec(pathname);
     const pixels = resolution ? Number(resolution[1]) * Number(resolution[2]) : 0;
-    let score = pixels / 1000;
 
-    if (pathname.endsWith(".m3u8")) {
-      score += 260_000;
+    if (isHlsMasterPlaylistPath(pathname)) {
+      return 260_000;
     }
 
     if (pathname.endsWith(".mp4") && !pathname.includes("/pl/")) {
-      score += 120_000;
+      return 160_000 + pixels / 1000;
     }
 
-    return score;
+    if (pathname.endsWith(".m3u8")) {
+      return 80_000 + pixels / 1000;
+    }
+
+    return pixels / 1000;
   } catch {
     return 0;
   }
@@ -182,8 +193,8 @@ function isVideoSegmentUrl(value: string): boolean {
       pathname.endsWith(".m4s") ||
       pathname.endsWith(".ts") ||
       pathname.includes("/seg/") ||
-      /\/vid\/avc1\/0\/0\/\d{2,5}x\d{2,5}\//.test(pathname) ||
-      (pathname.endsWith(".mp4") && pathname.includes("/pl/") && /(?:^|\/)(init|map)\.mp4$/.test(pathname))
+      (pathname.endsWith(".mp4") && /\/(?:vid|aud)\/[^/]+\/0\/0\//.test(pathname)) ||
+      (pathname.endsWith(".mp4") && pathname.includes("/pl/") && /(?:^|\/)(?:init|map)\.mp4$/.test(pathname))
     );
   } catch {
     return true;
@@ -224,7 +235,7 @@ function extractTwitterVideoMediaId(value: string | undefined): string | undefin
   try {
     const pathname = new URL(value).pathname;
 
-    return /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/]+)\//.exec(pathname)?.[1];
+    return /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/.]+)(?:\/|\.)/.exec(pathname)?.[1];
   } catch {
     return undefined;
   }
@@ -234,7 +245,7 @@ function extractTwitterVideoSourceId(value: string): string | undefined {
   try {
     const pathname = new URL(value).pathname;
 
-    return /\/(?:ext_tw_video|amplify_video|tweet_video)\/([^/]+)\//.exec(pathname)?.[1];
+    return /\/(?:ext_tw_video|amplify_video|tweet_video)\/([^/.]+)(?:\/|\.)/.exec(pathname)?.[1];
   } catch {
     return undefined;
   }

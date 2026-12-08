@@ -1,3 +1,4 @@
+import type { ScopedVideoUrls } from "../../shared/types/extension-message.types";
 import type {
   ExtractedPost,
   ImagePostMedia,
@@ -124,24 +125,33 @@ export function disposeXPostExtractor(): void {
   removeInlineButtons();
 }
 
-export function extractSelectedXPost(observedVideoUrls: string[] = [], expectedStatusUrl?: string): PostExtractionResult {
+export function extractSelectedXPost(
+  observedVideoUrls: string[] = [],
+  expectedStatusUrl?: string,
+  scopedVideoUrls?: ScopedVideoUrls
+): PostExtractionResult {
   const article = expectedStatusUrl ? findArticleByStatusUrl(expectedStatusUrl) ?? getCandidateArticle() : getCandidateArticle();
 
-  return extractArticle(article, "Open a supported social post or hover a post before opening Quoti.", observedVideoUrls);
+  return extractArticle(article, "Open a supported social post or hover a post before opening Quoti.", observedVideoUrls, scopedVideoUrls);
 }
 
-export function extractContextXPost(observedVideoUrls: string[] = []): PostExtractionResult {
+export function extractContextXPost(observedVideoUrls: string[] = [], scopedVideoUrls?: ScopedVideoUrls): PostExtractionResult {
   return extractArticle(
     contextArticle?.isConnected ? contextArticle : getCandidateArticle(),
     "Right-click a post before choosing Create Quoti card.",
-    observedVideoUrls
+    observedVideoUrls,
+    scopedVideoUrls
   );
 }
 
-export function extractInlineXPost(postId: string, observedVideoUrls: string[] = []): PostExtractionResult {
+export function extractInlineXPost(
+  postId: string,
+  observedVideoUrls: string[] = [],
+  scopedVideoUrls?: ScopedVideoUrls
+): PostExtractionResult {
   const article = document.querySelector<HTMLElement>(`[data-quoti-post-id="${postId}"]`);
 
-  return extractArticle(article, "Quoti could not read this post.", observedVideoUrls);
+  return extractArticle(article, "Quoti could not read this post.", observedVideoUrls, scopedVideoUrls);
 }
 
 function handleMouseOver(event: MouseEvent): void {
@@ -190,7 +200,12 @@ function handleDocumentClick(event: MouseEvent): void {
   void captureInlinePost(button.dataset.quotiPostId);
 }
 
-function extractArticle(article: HTMLElement | null, emptyReason: string, observedVideoUrls: string[]): PostExtractionResult {
+function extractArticle(
+  article: HTMLElement | null,
+  emptyReason: string,
+  observedVideoUrls: string[],
+  scopedVideoUrls?: ScopedVideoUrls
+): PostExtractionResult {
   if (!article) {
     return {
       status: "empty",
@@ -198,7 +213,7 @@ function extractArticle(article: HTMLElement | null, emptyReason: string, observ
     };
   }
 
-  const post = extractPostFromArticle(article, observedVideoUrls);
+  const post = extractPostFromArticle(article, observedVideoUrls, scopedVideoUrls);
 
   if (!hasExtractedPostContent(post)) {
     return {
@@ -389,11 +404,24 @@ async function extractInlineXPostWithVideoRetry(postId: string): Promise<PostExt
       await wait(delay);
     }
 
-    const result = extractInlineXPost(postId, await requestObservedVideoUrls());
+    const snapshot = await requestObservedVideoSnapshot();
+    const result = extractInlineXPost(postId, snapshot.observedVideoUrls, snapshot.scopedVideoUrls);
     latestResult = result;
 
     if (result.status !== "success" || !hasMissingVideoUrl(result.post)) {
       return result;
+    }
+
+    if (delay === 0) {
+      const resolvedPost = await requestResolvedPostVideoMedia(result.post);
+      latestResult = {
+        status: "success",
+        post: resolvedPost
+      };
+
+      if (!hasMissingVideoUrl(resolvedPost)) {
+        return latestResult;
+      }
     }
   }
 
@@ -408,20 +436,42 @@ function hasMissingVideoUrl(post: ExtractedPost): boolean {
 }
 
 function hasVideoMediaSource(media: VideoPostMedia): boolean {
-  return filterVideoUrlsForPoster(media.posterUrl, [media.url, ...(media.variants ?? [])]).length > 0;
+  return filterVideoUrlsForPoster(media.posterUrl, [media.url, ...(media.variants ?? [])]).some(
+    (url) => !isLikelyAudioOnlySourceUrl(url)
+  );
 }
 
 function getAllPostMedia(post: ExtractedPost): PostMedia[] {
   return [...post.media, ...(post.relatedPost?.media ?? [])];
 }
 
-async function requestObservedVideoUrls(): Promise<string[]> {
+async function requestObservedVideoSnapshot(): Promise<{ observedVideoUrls: string[]; scopedVideoUrls?: ScopedVideoUrls }> {
   try {
     const response = await chrome.runtime.sendMessage({ type: "QUOTI_READ_OBSERVED_VIDEO_URLS" });
 
-    return response?.status === "video-urls" && Array.isArray(response.observedVideoUrls) ? response.observedVideoUrls : [];
+    if (response?.status === "video-urls" && Array.isArray(response.observedVideoUrls)) {
+      return {
+        observedVideoUrls: response.observedVideoUrls,
+        scopedVideoUrls: response.scopedVideoUrls
+      };
+    }
+
+    return { observedVideoUrls: [] };
   } catch {
-    return [];
+    return { observedVideoUrls: [] };
+  }
+}
+
+async function requestResolvedPostVideoMedia(post: ExtractedPost): Promise<ExtractedPost> {
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "QUOTI_RESOLVE_POST_VIDEO_MEDIA",
+      post
+    });
+
+    return response?.status === "success" && response.post ? response.post : post;
+  } catch {
+    return post;
   }
 }
 
@@ -642,17 +692,25 @@ function pruneDisconnectedArticleReferences(): void {
   }
 }
 
-function extractPostFromArticle(article: HTMLElement, observedVideoUrls: string[]): ExtractedPost {
+function extractPostFromArticle(
+  article: HTMLElement,
+  observedVideoUrls: string[],
+  scopedVideoUrls?: ScopedVideoUrls
+): ExtractedPost {
   const platform = getCurrentPlatform();
 
   if (!platform.isX) {
     return extractGenericPostFromElement(article, platform, observedVideoUrls);
   }
 
-  return extractXPostFromArticle(article, observedVideoUrls);
+  return extractXPostFromArticle(article, observedVideoUrls, scopedVideoUrls);
 }
 
-function extractXPostFromArticle(article: HTMLElement, observedVideoUrls: string[]): ExtractedPost {
+function extractXPostFromArticle(
+  article: HTMLElement,
+  observedVideoUrls: string[],
+  scopedVideoUrls?: ScopedVideoUrls
+): ExtractedPost {
   const authorBlock = findPrimaryAuthorBlock(article);
   const authorName = readAuthorName(authorBlock);
   const authorHandle = readAuthorHandle(authorBlock);
@@ -665,10 +723,11 @@ function extractXPostFromArticle(article: HTMLElement, observedVideoUrls: string
     article,
     observedVideoUrls,
     validatedQuoteContainer,
-    mainStatusId
+    mainStatusId,
+    scopedVideoUrls
   );
   const authorAvatarUrl = readAuthorAvatarUrl(article, authorBlock, authorHandle, relatedContainer);
-  const media = readPostMedia(article, observedVideoUrls, relatedContainer);
+  const media = readPostMedia(article, observedVideoUrls, relatedContainer, scopedVideoUrls, mainStatusId);
 
   return {
     id: sourceUrl ?? `${authorHandle}-${content.slice(0, 32)}`,
@@ -1527,7 +1586,8 @@ function readPostContent(
   article: HTMLElement,
   observedVideoUrls: string[],
   precomputedRelatedContainer?: HTMLElement | null,
-  mainStatusId?: string
+  mainStatusId?: string,
+  scopedVideoUrls?: ScopedVideoUrls
 ): { content: string; relatedContainer?: HTMLElement | null; relatedPost?: RelatedPost } {
   const relatedContainer =
     precomputedRelatedContainer !== undefined
@@ -1539,7 +1599,7 @@ function readPostContent(
     ) ?? null;
   const content = primaryTextBlock ? readTweetTextBlockContent(primaryTextBlock) : "";
   const related = relatedContainer
-    ? readRelatedPost(article, primaryTextBlock, relatedContainer, observedVideoUrls, mainStatusId)
+    ? readRelatedPost(article, primaryTextBlock, relatedContainer, observedVideoUrls, mainStatusId, scopedVideoUrls)
     : undefined;
 
   return {
@@ -1554,7 +1614,8 @@ function readRelatedPost(
   _primaryBlock: HTMLElement | null,
   precomputedRelatedContainer: HTMLElement | null,
   observedVideoUrls: string[],
-  mainStatusId?: string
+  mainStatusId?: string,
+  scopedVideoUrls?: ScopedVideoUrls
 ): { container: HTMLElement | null; post?: RelatedPost } | undefined {
   if (!precomputedRelatedContainer) {
     return undefined;
@@ -1563,11 +1624,12 @@ function readRelatedPost(
   const authorBlock = precomputedRelatedContainer.querySelector<HTMLElement>('[data-testid="User-Name"]') ?? null;
   const authorName = authorBlock ? readAuthorName(authorBlock) : undefined;
   const authorHandle = authorBlock ? readAuthorHandle(authorBlock) : undefined;
-  const media = readPostMedia(precomputedRelatedContainer, observedVideoUrls);
+  const sourceUrl = readRelatedPostSourceUrl(precomputedRelatedContainer, mainStatusId);
+  const relatedStatusId = extractStatusIdFromUrl(sourceUrl);
+  const media = readPostMedia(precomputedRelatedContainer, observedVideoUrls, undefined, scopedVideoUrls, relatedStatusId);
   const relatedTextBlock = precomputedRelatedContainer?.querySelector<HTMLElement>('[data-testid="tweetText"]') ?? null;
   const visibleContent = relatedTextBlock ? readTweetTextBlockContent(relatedTextBlock) : "";
   const content = visibleContent ? readBestRelatedPostContent(visibleContent, precomputedRelatedContainer) : "";
-  const sourceUrl = readRelatedPostSourceUrl(precomputedRelatedContainer, mainStatusId);
 
   if (!content.trim() && media.length === 0) {
     return {
@@ -1963,8 +2025,14 @@ function readSourceUrl(time: HTMLTimeElement | null): string | undefined {
   return new URL(href, window.location.origin).toString();
 }
 
-function readPostMedia(root: HTMLElement, observedVideoUrls: string[], excludedContainer?: HTMLElement | null): PostMedia[] {
-  const videos = readPostVideos(root, observedVideoUrls, excludedContainer);
+function readPostMedia(
+  root: HTMLElement,
+  observedVideoUrls: string[],
+  excludedContainer?: HTMLElement | null,
+  scopedVideoUrls?: ScopedVideoUrls,
+  statusId?: string
+): PostMedia[] {
+  const videos = readPostVideos(root, observedVideoUrls, excludedContainer, scopedVideoUrls, statusId);
   const posterIdentities = new Set(
     videos.map((video) => getTwitterImageIdentity(video.posterUrl)).filter((identity): identity is string => Boolean(identity))
   );
@@ -1992,7 +2060,13 @@ function getTwitterImageIdentity(value: string | undefined): string | undefined 
   }
 }
 
-function readPostVideos(root: HTMLElement, observedVideoUrls: string[], excludedContainer?: HTMLElement | null): VideoPostMedia[] {
+function readPostVideos(
+  root: HTMLElement,
+  observedVideoUrls: string[],
+  excludedContainer?: HTMLElement | null,
+  scopedVideoUrls?: ScopedVideoUrls,
+  statusId?: string
+): VideoPostMedia[] {
   const videoKeys = new Set<string>();
   const results: VideoPostMedia[] = [];
   const handledContainers = new Set<HTMLElement>();
@@ -2010,9 +2084,13 @@ function readPostVideos(root: HTMLElement, observedVideoUrls: string[], excluded
       handledContainers.add(container);
     }
 
-    const posterUrl = normalizeImageUrl(video.poster) ?? findVideoPosterUrl(video);
+    const posterUrl =
+      normalizeImageUrl(video.poster) ??
+      (container ? findVideoContainerPosterUrl(container) : undefined) ??
+      findVideoPosterUrl(video);
     const containerVideoUrls = readArticleAttachedVideoUrls(container ?? video, excludedContainer);
-    const videoUrls = readVideoUrls(video, posterUrl, observedVideoUrls, containerVideoUrls);
+    const scopedDirectUrls = getScopedVideoUrlsForMedia(posterUrl, statusId, scopedVideoUrls);
+    const videoUrls = readVideoUrls(video, posterUrl, observedVideoUrls, containerVideoUrls, scopedDirectUrls);
     const url = videoUrls[0];
     const key = url ?? posterUrl;
 
@@ -2042,7 +2120,8 @@ function readPostVideos(root: HTMLElement, observedVideoUrls: string[], excluded
 
     const posterUrl = findVideoContainerPosterUrl(container);
     const containerVideoUrls = readArticleAttachedVideoUrls(container, excludedContainer);
-    const videoUrls = resolveScopedVideoUrls([], posterUrl, containerVideoUrls, observedVideoUrls);
+    const scopedDirectUrls = getScopedVideoUrlsForMedia(posterUrl, statusId, scopedVideoUrls);
+    const videoUrls = resolveScopedVideoUrls([], posterUrl, containerVideoUrls, observedVideoUrls, scopedDirectUrls);
     const url = videoUrls[0];
     const key = url ?? posterUrl;
 
@@ -2061,6 +2140,25 @@ function readPostVideos(root: HTMLElement, observedVideoUrls: string[], excluded
   });
 
   return results;
+}
+
+function getScopedVideoUrlsForMedia(
+  posterUrl: string | undefined,
+  statusId: string | undefined,
+  scopedVideoUrls?: ScopedVideoUrls
+): string[] {
+  if (!scopedVideoUrls) {
+    return [];
+  }
+
+  const posterIdentity = getTwitterImageIdentity(posterUrl);
+  const byPoster = posterIdentity ? scopedVideoUrls.byPosterIdentity?.[posterIdentity] ?? [] : [];
+
+  if (byPoster.length > 0) {
+    return byPoster;
+  }
+
+  return statusId ? scopedVideoUrls.byStatusId?.[statusId] ?? [] : [];
 }
 
 function findVideoContainerPosterUrl(container: HTMLElement): string | undefined {
@@ -2280,7 +2378,8 @@ function readVideoUrls(
   video: HTMLVideoElement,
   posterUrl: string | undefined,
   observedVideoUrls: string[],
-  containerVideoUrls: string[]
+  containerVideoUrls: string[],
+  scopedDirectUrls: string[] = []
 ): string[] {
   const directUrls = [
     video.currentSrc,
@@ -2288,27 +2387,30 @@ function readVideoUrls(
     ...Array.from(video.querySelectorAll<HTMLSourceElement>("source")).map((source) => source.src)
   ];
 
-  return resolveScopedVideoUrls(directUrls, posterUrl, containerVideoUrls, observedVideoUrls);
+  return resolveScopedVideoUrls(directUrls, posterUrl, containerVideoUrls, observedVideoUrls, scopedDirectUrls);
 }
 
 function resolveScopedVideoUrls(
   directUrls: Array<string | undefined>,
   posterUrl: string | undefined,
   containerVideoUrls: string[],
-  observedVideoUrls: string[]
+  observedVideoUrls: string[],
+  scopedDirectUrls: string[] = []
 ): string[] {
   rememberLocalObservedVideoUrls(observedVideoUrls);
   rememberLocalObservedVideoUrls(containerVideoUrls);
+  rememberLocalObservedVideoUrls(scopedDirectUrls);
 
   const mediaId = extractTwitterVideoMediaId(posterUrl);
 
   if (!mediaId) {
-    return filterVideoUrlsForPoster(undefined, [...directUrls, ...containerVideoUrls]);
+    return filterVideoUrlsForPoster(undefined, [...directUrls, ...containerVideoUrls, ...scopedDirectUrls]);
   }
 
   return filterVideoUrlsForPoster(posterUrl, [
     ...directUrls,
     ...containerVideoUrls,
+    ...scopedDirectUrls,
     ...observedVideoUrls,
     ...readLocalObservedVideoUrls()
   ]);
@@ -2413,11 +2515,13 @@ function rememberLocalObservedVideoUrls(urls: string[]): void {
   const nextUrls = [...localObservedVideoUrls];
 
   urls.forEach((url) => {
-    if (!url || nextUrls.includes(url)) {
+    const normalized = normalizeVideoUrl(url);
+
+    if (!normalized || isVideoSegmentUrl(normalized) || nextUrls.includes(normalized)) {
       return;
     }
 
-    nextUrls.push(url);
+    nextUrls.push(normalized);
   });
 
   localObservedVideoUrls = nextUrls.slice(-maxLocalObservedVideoUrls);
@@ -2436,13 +2540,21 @@ function extractTwitterVideoMediaId(value: string | undefined): string | undefin
     return undefined;
   }
 
-  return /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/]+)\//.exec(url.pathname)?.[1];
+  return /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/.]+)(?:\/|\.)/.exec(url.pathname)?.[1];
 }
 
 function isVideoSegmentUrl(value: string): boolean {
   const pathname = new URL(value).pathname.toLowerCase();
 
   return pathname.endsWith(".m4s") || pathname.endsWith(".ts") || pathname.includes("/seg/") || isTwitterDashInitUrl(pathname) || isTwitterHlsInitUrl(pathname);
+}
+
+function isHlsMasterPlaylistPath(pathname: string): boolean {
+  return (
+    pathname.endsWith(".m3u8") &&
+    !/\/(\d{2,5})x(\d{2,5})(?:\/|$)/.test(pathname) &&
+    !/\/(?:avc1|hev1|hvc1|vp09|av01)(?:\/|$)/.test(pathname)
+  );
 }
 
 function scoreVideoUrl(value: string): number {
@@ -2455,21 +2567,24 @@ function scoreVideoUrl(value: string): number {
 
   const resolution = /\/(\d{2,5})x(\d{2,5})(?:\/|$)/.exec(pathname);
   const pixels = resolution ? Number(resolution[1]) * Number(resolution[2]) : 0;
-  let score = pixels / 1000;
 
-  if (pathname.endsWith(".m3u8")) {
-    score += 160_000;
+  if (isHlsMasterPlaylistPath(pathname)) {
+    return 260_000;
   }
 
   if (isLikelyPlayableMp4(pathname)) {
-    score += 120_000;
+    return 160_000 + pixels / 1000;
   }
 
-  return score;
+  if (pathname.endsWith(".m3u8")) {
+    return 80_000 + pixels / 1000;
+  }
+
+  return pixels / 1000;
 }
 
 function isTwitterDashInitUrl(pathname: string): boolean {
-  return pathname.endsWith(".mp4") && /\/vid\/avc1\/0\/0\/\d{2,5}x\d{2,5}\//.test(pathname);
+  return pathname.endsWith(".mp4") && /\/(?:vid|aud)\/[^/]+\/0\/0\//.test(pathname);
 }
 
 function isTwitterHlsInitUrl(pathname: string): boolean {
@@ -2493,7 +2608,7 @@ function normalizeVideoUrl(value: string | undefined): string | null {
     return null;
   }
 
-  if (!["http:", "https:"].includes(url.protocol) || !url.hostname.endsWith("twimg.com")) {
+  if (!["http:", "https:"].includes(url.protocol) || url.hostname !== "video.twimg.com") {
     return null;
   }
 
@@ -2504,7 +2619,7 @@ function extractTwitterVideoSourceId(value: string): string | undefined {
   try {
     const pathname = new URL(value).pathname;
 
-    return /\/(?:ext_tw_video|amplify_video|tweet_video)\/([^/]+)\//.exec(pathname)?.[1];
+    return /\/(?:ext_tw_video|amplify_video|tweet_video)\/([^/.]+)(?:\/|\.)/.exec(pathname)?.[1];
   } catch {
     return undefined;
   }

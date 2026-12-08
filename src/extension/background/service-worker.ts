@@ -1,6 +1,16 @@
-import type { QuotiMessageResponse } from "../../shared/types/extension-message.types";
+import type { QuotiMessageResponse, ScopedVideoUrls } from "../../shared/types/extension-message.types";
 import type { ExtractedPost, PostMedia, VideoPostMedia } from "../../shared/types/post.types";
 import { latestPostStorageKey, readQuotiSettings } from "../../shared/settings/quoti-settings";
+import {
+  extractTwitterVideoMediaId,
+  extractTwitterVideoSourceId,
+  fetchXStatusVideoMedia,
+  hydratePostMissingXVideoMedia,
+  isLikelyAudioOnlySourceUrl,
+  isVideoSegmentUrl,
+  scoreVideoSourceUrl,
+  type ResolvedXVideoMedia
+} from "./x-video-resolver";
 
 const contextMenuId = "quoti-create-card";
 const supportedDocumentUrlPatterns = [
@@ -22,12 +32,14 @@ const observedVideoUrlsStorageKey = "quoti-observed-video-urls";
 const hydratedRelatedPostsStorageKey = "quoti-hydrated-related-posts";
 const maxCachedVideoUrlsPerTab = 80;
 const maxHydratedRelatedPosts = 40;
+const maxResolvedStatusVideosCache = 60;
 const hydratedRelatedPostsByUrl = new Map<string, ExtractedPost>();
 const observedVideoUrlsByTabId = new Map<number, string[]>();
+const resolvedStatusVideosCache = new Map<string, ResolvedXVideoMedia[]>();
 
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (details.tabId < 0 || !isTwitterVideoUrl(details.url)) {
+    if (details.tabId < 0 || !isTwitterVideoUrl(details.url) || isVideoSegmentUrl(details.url)) {
       return undefined;
     }
 
@@ -76,9 +88,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "QUOTI_READ_OBSERVED_VIDEO_URLS") {
-    void readObservedVideoUrlsFromSender(message.tabId ?? _sender.tab?.id).then((observedVideoUrls) =>
-      sendResponse({ status: "video-urls", observedVideoUrls })
+    void readObservedVideoSnapshotFromSender(message.tabId ?? _sender.tab?.id).then((snapshot) =>
+      sendResponse({
+        status: "video-urls",
+        observedVideoUrls: snapshot.observedVideoUrls,
+        scopedVideoUrls: snapshot.scopedVideoUrls
+      })
     );
+    return true;
+  }
+
+  if (message.type === "QUOTI_RESOLVE_POST_VIDEO_MEDIA") {
+    void hydrateMissingXVideoMediaWithCache(message.post)
+      .then((post) => sendResponse({ status: "success", post }))
+      .catch(() => sendResponse({ status: "success", post: message.post }));
     return true;
   }
 
@@ -153,15 +176,26 @@ async function requestContextPost(tabId: number): Promise<QuotiMessageResponse> 
       await wait(delay);
     }
 
+    const snapshot = await readObservedVideoSnapshot(tabId);
     const response = (await chrome.tabs.sendMessage(tabId, {
       type: "QUOTI_GET_CONTEXT_POST",
-      observedVideoUrls: await readObservedVideoUrls(tabId)
+      observedVideoUrls: snapshot.observedVideoUrls,
+      scopedVideoUrls: snapshot.scopedVideoUrls
     })) as QuotiMessageResponse;
 
     latestResponse = response;
 
     if (response.status !== "success" || !hasMissingVideoUrl(response.post)) {
       return response;
+    }
+
+    if (delay === 0) {
+      const hydratedPost = await hydrateMissingXVideoMediaWithCache(response.post);
+      latestResponse = { status: "success", post: hydratedPost };
+
+      if (!hasMissingVideoUrl(hydratedPost)) {
+        return latestResponse;
+      }
     }
   }
 
@@ -173,7 +207,9 @@ function hasMissingVideoUrl(post: ExtractedPost): boolean {
 }
 
 function hasVideoMediaSource(media: VideoPostMedia): boolean {
-  return filterVideoSourceUrlsForMedia(media.posterUrl, [media.url, ...(media.variants ?? [])]).length > 0;
+  return filterVideoSourceUrlsForMedia(media.posterUrl, [media.url, ...(media.variants ?? [])]).some(
+    (url) => !isLikelyAudioOnlySourceUrl(url)
+  );
 }
 
 function getAllPostMedia(post: ExtractedPost): PostMedia[] {
@@ -188,7 +224,7 @@ function normalizeVideoSourceUrl(value: string | undefined): string | undefined 
   try {
     const url = new URL(value.replace(/\\u0026/g, "&").replace(/&amp;/g, "&"));
 
-    if (!["http:", "https:"].includes(url.protocol) || !url.hostname.endsWith("twimg.com")) {
+    if (!["http:", "https:"].includes(url.protocol) || url.hostname !== "video.twimg.com") {
       return undefined;
     }
 
@@ -200,43 +236,26 @@ function normalizeVideoSourceUrl(value: string | undefined): string | undefined 
 
 function filterVideoSourceUrlsForMedia(posterUrl: string | undefined, sourceUrls: Array<string | undefined>): string[] {
   const mediaId = extractTwitterVideoMediaId(posterUrl);
-  const urls = sourceUrls.map(normalizeVideoSourceUrl).filter((url): url is string => Boolean(url));
+  const urls = sourceUrls
+    .map(normalizeVideoSourceUrl)
+    .filter((url): url is string => Boolean(url))
+    .filter((url) => !isVideoSegmentUrl(url));
 
   if (!mediaId) {
-    return [...new Set(urls)];
+    return [...new Set(urls)].sort((a, b) => scoreVideoSourceUrl(b) - scoreVideoSourceUrl(a));
   }
 
-  return [...new Set(urls.filter((url) => extractTwitterVideoSourceId(url) === mediaId))];
-}
-
-function extractTwitterVideoMediaId(value: string | undefined): string | undefined {
-  if (!value) {
-    return undefined;
-  }
-
-  try {
-    const pathname = new URL(value).pathname;
-
-    return /\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/]+)\//.exec(pathname)?.[1];
-  } catch {
-    return undefined;
-  }
-}
-
-function extractTwitterVideoSourceId(value: string): string | undefined {
-  try {
-    const pathname = new URL(value).pathname;
-
-    return /\/(?:ext_tw_video|amplify_video|tweet_video)\/([^/]+)\//.exec(pathname)?.[1];
-  } catch {
-    return undefined;
-  }
+  return [...new Set(urls.filter((url) => extractTwitterVideoSourceId(url) === mediaId))].sort(
+    (a, b) => scoreVideoSourceUrl(b) - scoreVideoSourceUrl(a)
+  );
 }
 
 async function handleInlinePostCaptured(post: unknown): Promise<void> {
   if (isExtractedPost(post)) {
+    const hydratedPost = hasMissingVideoUrl(post) ? await hydrateMissingXVideoMediaWithCache(post) : post;
+
     await chrome.storage.session.set({
-      [latestPostStorageKey]: post
+      [latestPostStorageKey]: hydratedPost
     });
   }
 
@@ -361,20 +380,28 @@ async function extractPostFromHydrationTab(tabId: number, expectedStatusUrl: str
       await wait(delay);
     }
 
+    const snapshot = await readObservedVideoSnapshot(tabId);
     const response = (await chrome.tabs.sendMessage(tabId, {
       type: "QUOTI_GET_SELECTED_POST",
-      observedVideoUrls: await readObservedVideoUrls(tabId),
+      observedVideoUrls: snapshot.observedVideoUrls,
+      scopedVideoUrls: snapshot.scopedVideoUrls,
       expectedStatusUrl
     })) as QuotiMessageResponse;
 
     latestResponse = response;
 
     if (response.status === "success" && response.post.content) {
-      return response.post;
+      return hasMissingVideoUrl(response.post) ? hydrateMissingXVideoMediaWithCache(response.post) : response.post;
     }
   }
 
-  return latestResponse?.status === "success" ? latestResponse.post : null;
+  if (latestResponse?.status !== "success") {
+    return null;
+  }
+
+  return hasMissingVideoUrl(latestResponse.post)
+    ? hydrateMissingXVideoMediaWithCache(latestResponse.post)
+    : latestResponse.post;
 }
 
 function waitForTabReady(tabId: number): Promise<void> {
@@ -444,17 +471,57 @@ async function ensureContentScript(tabId: number): Promise<void> {
   }
 }
 
-async function readObservedVideoUrls(tabId: number): Promise<string[]> {
+type ObservedVideoSnapshot = {
+  observedVideoUrls: string[];
+  scopedVideoUrls: ScopedVideoUrls;
+};
+
+async function hydrateMissingXVideoMediaWithCache(post: ExtractedPost): Promise<ExtractedPost> {
+  if (!hasMissingVideoUrl(post)) {
+    return post;
+  }
+
+  return hydratePostMissingXVideoMedia(post, async (statusId) => {
+    const cached = resolvedStatusVideosCache.get(statusId);
+    if (cached) {
+      return cached;
+    }
+
+    const videos = await fetchXStatusVideoMedia(statusId);
+    if (videos.length > 0) {
+      resolvedStatusVideosCache.set(statusId, videos);
+      if (resolvedStatusVideosCache.size > maxResolvedStatusVideosCache) {
+        const oldestKey = resolvedStatusVideosCache.keys().next().value;
+        if (oldestKey) {
+          resolvedStatusVideosCache.delete(oldestKey);
+        }
+      }
+    }
+
+    return videos;
+  });
+}
+
+async function readObservedVideoSnapshot(tabId: number): Promise<ObservedVideoSnapshot> {
   const cachedVideoUrls = await readCachedObservedVideoUrls(tabId);
 
   try {
     const [result] = await chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
-      func: readMainWorldVideoUrls
+      func: readMainWorldVideoSnapshot
     });
 
-    const pageVideoUrls = Array.isArray(result?.result) ? result.result.filter((url): url is string => typeof url === "string") : [];
+    const snapshot = result?.result as
+      | {
+          byPosterIdentity?: Record<string, string[]>;
+          byStatusId?: Record<string, string[]>;
+          observedVideoUrls?: unknown[];
+        }
+      | undefined;
+    const pageVideoUrls = Array.isArray(snapshot?.observedVideoUrls)
+      ? snapshot.observedVideoUrls.filter((url): url is string => typeof url === "string")
+      : [];
     const urls = [...new Set([...cachedVideoUrls, ...pageVideoUrls])].slice(-maxCachedVideoUrlsPerTab);
 
     if (urls.length > cachedVideoUrls.length) {
@@ -462,17 +529,50 @@ async function readObservedVideoUrls(tabId: number): Promise<string[]> {
       await writeStoredObservedVideoUrls(tabId, urls);
     }
 
-    return urls;
+    return {
+      observedVideoUrls: urls,
+      scopedVideoUrls: {
+        byPosterIdentity: snapshot?.byPosterIdentity ?? {},
+        byStatusId: snapshot?.byStatusId ?? {}
+      }
+    };
   } catch {
-    return cachedVideoUrls;
+    return {
+      observedVideoUrls: cachedVideoUrls,
+      scopedVideoUrls: {}
+    };
   }
 }
 
-function readMainWorldVideoUrls(): string[] {
-  const urls = new Set<string>();
-  const seen = new WeakSet<object>();
+function readMainWorldVideoSnapshot(): {
+  byPosterIdentity: Record<string, string[]>;
+  byStatusId: Record<string, string[]>;
+  observedVideoUrls: string[];
+} {
+  const globalUrls = new Set<string>();
+  const byPosterIdentityMap = new Map<string, Set<string>>();
+  const byStatusIdMap = new Map<string, Set<string>>();
+  const blockedKeys = new Set([
+    "return",
+    "sibling",
+    "child",
+    "alternate",
+    "stateNode",
+    "_owner",
+    "_store",
+    "dependencies",
+    "memoizedState",
+    "updateQueue",
+    "quoted_status_result",
+    "quoted_tweet_results",
+    "quoted_status",
+    "parent",
+    "replies",
+    "timeline",
+    "conversation"
+  ]);
 
-  const isVideoSegmentUrl = (value: string): boolean => {
+  const isSegment = (value: string): boolean => {
     try {
       const pathname = new URL(value).pathname.toLowerCase();
 
@@ -480,11 +580,21 @@ function readMainWorldVideoUrls(): string[] {
         pathname.endsWith(".m4s") ||
         pathname.endsWith(".ts") ||
         pathname.includes("/seg/") ||
-        /\/vid\/avc1\/0\/0\/\d{2,5}x\d{2,5}\//.test(pathname) ||
-        (pathname.endsWith(".mp4") && pathname.includes("/pl/") && /(?:^|\/)(init|map)\.mp4$/.test(pathname))
+        (pathname.endsWith(".mp4") && /\/(?:vid|aud)\/[^/]+\/0\/0\//.test(pathname)) ||
+        (pathname.endsWith(".mp4") && pathname.includes("/pl/") && /(?:^|\/)(?:init|map)\.mp4$/.test(pathname))
       );
     } catch {
       return true;
+    }
+  };
+
+  const isAudioOnly = (value: string): boolean => {
+    try {
+      const pathname = new URL(value).pathname.toLowerCase();
+
+      return /(?:^|\/)(?:audio|aud|mp4a|aac)(?:[./_-]|\/|$)/.test(pathname);
+    } catch {
+      return false;
     }
   };
 
@@ -496,7 +606,7 @@ function readMainWorldVideoUrls(): string[] {
     try {
       const url = new URL(value.replace(/\\u0026/g, "&").replace(/&amp;/g, "&"));
 
-      if (!["http:", "https:"].includes(url.protocol) || url.hostname !== "video.twimg.com" || isVideoSegmentUrl(url.toString())) {
+      if (!["http:", "https:"].includes(url.protocol) || url.hostname !== "video.twimg.com" || isSegment(url.toString())) {
         return null;
       }
 
@@ -506,23 +616,112 @@ function readMainWorldVideoUrls(): string[] {
     }
   };
 
-  const collectFromString = (value: string): void => {
+  const scoreVideoUrl = (value: string): number => {
+    try {
+      const pathname = new URL(value).pathname.toLowerCase();
+
+      if (isAudioOnly(value)) {
+        return -1;
+      }
+
+      const resolution = /\/(\d{2,5})x(\d{2,5})(?:\/|$)/.exec(pathname);
+      const pixels = resolution ? Number(resolution[1]) * Number(resolution[2]) : 0;
+      const isMasterHls =
+        pathname.endsWith(".m3u8") &&
+        !/\/(\d{2,5})x(\d{2,5})(?:\/|$)/.test(pathname) &&
+        !/\/(?:avc1|hev1|hvc1|vp09|av01)(?:\/|$)/.test(pathname);
+
+      if (isMasterHls) {
+        return 260_000;
+      }
+
+      if (pathname.endsWith(".mp4") && !pathname.includes("/pl/")) {
+        return 160_000 + pixels / 1000;
+      }
+
+      if (pathname.endsWith(".m3u8")) {
+        return 80_000 + pixels / 1000;
+      }
+
+      return pixels / 1000;
+    } catch {
+      return 0;
+    }
+  };
+
+  const getImageIdentity = (value: string | undefined): string | undefined => {
+    if (!value) {
+      return undefined;
+    }
+
+    try {
+      const pathname = new URL(value).pathname;
+      const filename = pathname.split("/").filter(Boolean).pop() ?? "";
+
+      return filename.split(".")[0] || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const addToMap = (map: Map<string, Set<string>>, key: string | undefined, url: string): void => {
+    if (!key) {
+      return;
+    }
+
+    let set = map.get(key);
+    if (!set) {
+      set = new Set<string>();
+      map.set(key, set);
+    }
+
+    set.add(url);
+  };
+
+  const collectFromString = (value: string, targetUrls: Set<string>, posterIdentity?: string, statusId?: string): void => {
     const matches = value.match(/https?:\/\/video\.twimg\.com\/[^"'\s\\<>]+/g) ?? [];
 
     matches.map(normalizeVideoUrl).forEach((url) => {
-      if (url) {
-        urls.add(url);
+      if (!url) {
+        return;
       }
+
+      globalUrls.add(url);
+      targetUrls.add(url);
+      addToMap(byPosterIdentityMap, posterIdentity, url);
+      addToMap(byStatusIdMap, statusId, url);
     });
   };
 
-  const collectFromValue = (value: unknown, depth: number): void => {
-    if (depth > 10 || urls.size > 120 || value === null || value === undefined) {
+  const extractPosterIdentityFromMediaRecord = (record: Record<string, unknown>): string | undefined => {
+    const candidates = [record.media_url_https, record.media_url, record.poster, record.thumbnail_url];
+
+    for (const candidate of candidates) {
+      if (typeof candidate === "string") {
+        const identity = getImageIdentity(candidate);
+        if (identity) {
+          return identity;
+        }
+      }
+    }
+
+    return undefined;
+  };
+
+  const collectFromValue = (
+    value: unknown,
+    depth: number,
+    targetUrls: Set<string>,
+    seen: WeakSet<object>,
+    activePosterIdentity?: string,
+    activeStatusId?: string
+  ): void => {
+    if (depth > 10 || targetUrls.size > 120 || value === null || value === undefined) {
       return;
     }
 
     if (typeof value === "string") {
-      collectFromString(value);
+      collectFromString(value, targetUrls, activePosterIdentity, activeStatusId);
       return;
     }
 
@@ -537,52 +736,111 @@ function readMainWorldVideoUrls(): string[] {
     }
 
     if (Array.isArray(value)) {
-      value.slice(0, 80).forEach((item) => collectFromValue(item, depth + 1));
+      value.slice(0, 80).forEach((item) => collectFromValue(item, depth + 1, targetUrls, seen, activePosterIdentity, activeStatusId));
       return;
     }
 
-    Object.entries(value as Record<string, unknown>)
+    const record = value as Record<string, unknown>;
+    const recordPosterIdentity = extractPosterIdentityFromMediaRecord(record) ?? activePosterIdentity;
+    const rawId = typeof record.rest_id === "string" ? record.rest_id : typeof record.id_str === "string" ? record.id_str : undefined;
+    const recordStatusId = rawId && /^\d+$/.test(rawId) ? rawId : activeStatusId;
+
+    Object.entries(record)
+      .filter(([key]) => !blockedKeys.has(key))
       .slice(0, 160)
-      .forEach(([, item]) => collectFromValue(item, depth + 1));
+      .forEach(([, item]) => collectFromValue(item, depth + 1, targetUrls, seen, recordPosterIdentity, recordStatusId));
   };
 
-  const scoreVideoUrl = (value: string): number => {
-    try {
-      const pathname = new URL(value).pathname.toLowerCase();
+  const inspectReactNode = (node: Element, targetUrls: Set<string>, seen: WeakSet<object>, posterIdentity?: string, statusId?: string): void => {
+    const record = node as unknown as Record<string, unknown>;
 
-      if (isLikelyAudioOnlySourceUrl(value)) {
-        return -1;
+    Object.keys(record).forEach((key) => {
+      if (key.startsWith("__reactProps$")) {
+        collectFromValue(record[key], 0, targetUrls, seen, posterIdentity, statusId);
+        return;
       }
 
-      const resolution = /\/(\d{2,5})x(\d{2,5})(?:\/|$)/.exec(pathname);
-      const pixels = resolution ? Number(resolution[1]) * Number(resolution[2]) : 0;
-      let score = pixels / 1000;
+      if (key.startsWith("__reactFiber$")) {
+        let fiber = record[key] as Record<string, unknown> | null | undefined;
+        let hops = 0;
 
-      if (pathname.endsWith(".m3u8")) {
-        score += 160_000;
+        while (fiber && typeof fiber === "object" && hops < 15) {
+          if (fiber.memoizedProps) {
+            collectFromValue(fiber.memoizedProps, 0, targetUrls, seen, posterIdentity, statusId);
+          }
+
+          if (fiber.pendingProps && fiber.pendingProps !== fiber.memoizedProps) {
+            collectFromValue(fiber.pendingProps, 0, targetUrls, seen, posterIdentity, statusId);
+          }
+
+          fiber = fiber.return as Record<string, unknown> | null | undefined;
+          hops += 1;
+        }
       }
-
-      if (pathname.endsWith(".mp4") && !pathname.includes("/pl/")) {
-        score += 120_000;
-      }
-
-      return score;
-    } catch {
-      return 0;
-    }
+    });
   };
-  const isLikelyAudioOnlySourceUrl = (value: string): boolean => {
-    try {
-      const pathname = new URL(value).pathname.toLowerCase();
 
-      return /(?:^|\/)(?:audio|aud|mp4a|aac)(?:[./_-]|\/|$)/.test(pathname);
-    } catch {
-      return false;
+  const findContainerPosterIdentity = (container: HTMLElement): string | undefined => {
+    const video = container.tagName === "VIDEO" ? (container as HTMLVideoElement) : container.querySelector<HTMLVideoElement>("video");
+
+    if (video?.poster) {
+      const id = getImageIdentity(video.poster);
+      if (id) {
+        return id;
+      }
     }
+
+    for (const img of Array.from(container.querySelectorAll<HTMLImageElement>("img"))) {
+      const id = getImageIdentity(img.currentSrc || img.src);
+      if (id) {
+        return id;
+      }
+    }
+
+    for (const el of [container, ...Array.from(container.querySelectorAll<HTMLElement>("*"))].slice(0, 30)) {
+      const bg = el.style?.backgroundImage || "";
+      const match = /https?:\/\/pbs\.twimg\.com\/[^"'\s\\<>),]+/.exec(bg)?.[0];
+      const id = getImageIdentity(match);
+      if (id) {
+        return id;
+      }
+    }
+
+    return undefined;
+  };
+
+  const findArticleStatusId = (article: HTMLElement): string | undefined => {
+    const times = Array.from(article.querySelectorAll<HTMLTimeElement>("time"));
+
+    for (const time of times) {
+      if (time.closest('[role="link"][tabindex="0"]')) {
+        continue;
+      }
+
+      const href = time.closest("a")?.getAttribute("href");
+      const statusId = href ? /\/status\/(\d+)/.exec(href)?.[1] : undefined;
+      if (statusId) {
+        return statusId;
+      }
+    }
+
+    for (const link of Array.from(article.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]'))) {
+      if (link.closest('[role="link"][tabindex="0"]')) {
+        continue;
+      }
+
+      const href = link.getAttribute("href");
+      const statusId = href ? /\/status\/(\d+)/.exec(href)?.[1] : undefined;
+      if (statusId) {
+        return statusId;
+      }
+    }
+
+    return undefined;
   };
 
   try {
-    performance.getEntriesByType("resource").forEach((entry) => collectFromString(entry.name));
+    performance.getEntriesByType("resource").forEach((entry) => collectFromString(entry.name, globalUrls));
   } catch {
     // Continue with DOM-attached data.
   }
@@ -590,30 +848,59 @@ function readMainWorldVideoUrls(): string[] {
   Array.from(document.querySelectorAll<HTMLElement>("article"))
     .slice(0, 40)
     .forEach((article) => {
-      const nodes = [article, ...Array.from(article.querySelectorAll<HTMLElement>("*"))].slice(0, 120);
+      const articleStatusId = findArticleStatusId(article);
+      const articleSeen = new WeakSet<object>();
+      const articleUrls = new Set<string>();
+      inspectReactNode(article, articleUrls, articleSeen, undefined, articleStatusId);
 
-      nodes.forEach((node) => {
-        Object.keys(node)
-          .filter((key) => key.startsWith("__reactProps$") || key.startsWith("__reactFiber$"))
-          .forEach((key) => collectFromValue((node as unknown as Record<string, unknown>)[key], 0));
+      const videoContainers = Array.from(
+        article.querySelectorAll<HTMLElement>('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video')
+      );
+
+      videoContainers.forEach((container) => {
+        const posterIdentity = findContainerPosterIdentity(container);
+        const isQuoted = Boolean(container.closest('[role="link"][tabindex="0"]'));
+        const statusId = isQuoted ? undefined : articleStatusId;
+        const containerUrls = new Set<string>();
+        const seen = new WeakSet<object>();
+        const nodes: Element[] = [container, ...Array.from(container.querySelectorAll("*")).slice(0, 60)];
+
+        let ancestor: HTMLElement | null = container.parentElement;
+        while (ancestor) {
+          nodes.push(ancestor);
+          if (ancestor === article) {
+            break;
+          }
+          ancestor = ancestor.parentElement;
+        }
+
+        nodes.forEach((node) => inspectReactNode(node, containerUrls, seen, posterIdentity, statusId));
       });
     });
 
-  return [...urls].sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
+  const sortUrls = (urls: Iterable<string>): string[] => [...new Set(urls)].sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
+
+  return {
+    observedVideoUrls: sortUrls(globalUrls),
+    byPosterIdentity: Object.fromEntries([...byPosterIdentityMap.entries()].map(([key, urls]) => [key, sortUrls(urls)])),
+    byStatusId: Object.fromEntries([...byStatusIdMap.entries()].map(([key, urls]) => [key, sortUrls(urls)]))
+  };
 }
 
-async function readObservedVideoUrlsFromSender(tabId: number | undefined): Promise<string[]> {
+async function readObservedVideoSnapshotFromSender(tabId: number | undefined): Promise<ObservedVideoSnapshot> {
   if (!tabId) {
-    return [];
+    return { observedVideoUrls: [], scopedVideoUrls: {} };
   }
 
-  return readObservedVideoUrls(tabId);
+  return readObservedVideoSnapshot(tabId);
 }
 
 async function readCachedObservedVideoUrls(tabId: number): Promise<string[]> {
   const memoryUrls = observedVideoUrlsByTabId.get(tabId) ?? [];
   const storedUrls = await readStoredObservedVideoUrls(tabId);
-  const urls = [...new Set([...storedUrls, ...memoryUrls])].slice(-maxCachedVideoUrlsPerTab);
+  const urls = [...new Set([...storedUrls, ...memoryUrls])]
+    .filter((url) => !isVideoSegmentUrl(url))
+    .slice(-maxCachedVideoUrlsPerTab);
 
   if (urls.length > 0) {
     observedVideoUrlsByTabId.set(tabId, urls);
@@ -623,13 +910,22 @@ async function readCachedObservedVideoUrls(tabId: number): Promise<string[]> {
 }
 
 async function rememberObservedVideoUrl(tabId: number, url: string): Promise<void> {
-  const cachedUrls = await readCachedObservedVideoUrls(tabId);
-
-  if (cachedUrls.includes(url)) {
+  if (isVideoSegmentUrl(url)) {
     return;
   }
 
-  const urls = [...cachedUrls, url].slice(-maxCachedVideoUrlsPerTab);
+  const currentMemory = observedVideoUrlsByTabId.get(tabId) ?? [];
+  if (!currentMemory.includes(url)) {
+    observedVideoUrlsByTabId.set(tabId, [...currentMemory, url].slice(-maxCachedVideoUrlsPerTab));
+  }
+
+  const cachedUrls = await readCachedObservedVideoUrls(tabId);
+
+  if (cachedUrls.includes(url) && currentMemory.includes(url)) {
+    return;
+  }
+
+  const urls = [...new Set([...cachedUrls, url])].slice(-maxCachedVideoUrlsPerTab);
 
   observedVideoUrlsByTabId.set(tabId, urls);
   await writeStoredObservedVideoUrls(tabId, urls);

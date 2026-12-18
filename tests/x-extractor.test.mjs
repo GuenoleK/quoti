@@ -20,6 +20,14 @@ class MockElement extends MockNode {
     super(1, "");
     this.tagName = tagName.toUpperCase();
     this.attrs = { ...attrs };
+    this.id = typeof attrs.id === "string" ? attrs.id : "";
+    this.className = typeof attrs.class === "string" ? attrs.class : "";
+    const classSet = new Set(this.className.split(/\s+/).filter(Boolean));
+    this.classList = {
+      contains: (name) => classSet.has(name),
+      add: (name) => classSet.add(name),
+      remove: (name) => classSet.delete(name)
+    };
     this.style = { backgroundImage: "" };
     this.tabIndex = typeof attrs.tabIndex === "number" ? attrs.tabIndex : -1;
     this.childNodes = [];
@@ -118,6 +126,12 @@ function matchesSingleSelector(el, selector) {
     return false;
   }
 
+  const classPattern = /\.([a-zA-Z0-9_-]+)/g;
+  let classMatch;
+  while ((classMatch = classPattern.exec(selector))) {
+    if (!el.classList?.contains(classMatch[1])) return false;
+  }
+
   const attrPattern = /\[([a-zA-Z0-9_-]+)(?:([*^$]?=)"([^"]*)")?\]/g;
   let match;
   while ((match = attrPattern.exec(selector))) {
@@ -193,13 +207,33 @@ const extractor = loadFunctions(
     "extractTwitterPostImageUrls",
     "extractXPostFromArticle",
     "findPrimaryAuthorBlock",
+    "findAuthorBlockInRoot",
+    "findAriaLabelledBySlotId",
+    "getArticleSlotElement",
     "findPrimaryTimeElement",
+    "findPrimaryTimeLink",
+    "readPrimarySourceUrl",
+    "readPublishedAt",
+    "decodeSnowflakeIsoDate",
+    "isCanonicalStatusHref",
+    "isInsideReplyComposer",
+    "isInsideEmbeddedQuote",
+    "isClosestWithinRoot",
     "isWithinArticleRoot",
+    "normalizeXPostElement",
+    "shouldInjectInlineButton",
+    "getInlineButtonPlacement",
+    "findViewsElement",
+    "isViewsText",
+    "getCurrentPlatform",
     "findQuoteContainer",
     "hasQuoteContentSignal",
     "validateQuoteContainer",
     "collectContainerStatusIds",
     "readPostContent",
+    "findPrimaryTextBlock",
+    "findQuotedTextBlock",
+    "findStructuralXTextBlock",
     "readRelatedPost",
     "readBestRelatedPostContent",
     "readReactTextCandidates",
@@ -286,10 +320,17 @@ const extractor = loadFunctions(
       "conversation"
     ]),
     avatarImageSelector:
-      '[data-testid="Tweet-User-Avatar"] img, [data-testid^="UserAvatar-Container"] img, [data-testid="UserAvatar-Container-unknown"] img, img[src*="/profile_images/"], img[srcset*="/profile_images/"]',
-    avatarContainerSelector: '[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-testid="UserAvatar-Container-unknown"]',
+      '[data-testid="Tweet-User-Avatar"] img, [data-testid^="UserAvatar-Container"] img, [data-testid="UserAvatar-Container-unknown"] img, .x-avatar img, img[src*="/profile_images/"], img[srcset*="/profile_images/"]',
+    avatarContainerSelector:
+      '[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-testid="UserAvatar-Container-unknown"], .x-avatar',
+    embeddedQuoteSelector: '[data-slot="embedded-tweet-frame"]',
+    inlineButtonClassName: "quoti-inline-button",
+    twitterSnowflakeEpochMs: 1288834974657n,
     maxLocalObservedVideoUrls: 120,
-    localObservedVideoUrls: []
+    localObservedVideoUrls: [],
+    findGenericSourceLink: () => null,
+    readGenericPostContent: () => "",
+    readGenericPostMedia: () => []
   }
 );
 
@@ -453,6 +494,7 @@ test("disposeXPostExtractor and readContentScriptSettings do not throw when chro
       },
       handleMouseOver() {},
       handleContextMenu() {},
+      handleDocumentPointerDown() {},
       handleDocumentClick() {},
       handleStorageChanged() {},
       removeInlineButtons() {}
@@ -527,4 +569,215 @@ test("scoreVideoUrl ranks master HLS playlist above video-only variant HLS playl
 
   assert.ok(master > mp4);
   assert.ok(mp4 > variant);
+});
+
+test("extractXPostFromArticle extracts new X timeline DOM with embedded quote tweet and Snowflake timestamp", () => {
+  const mainAvatar = new MockImage({
+    alt: "@bastiengares",
+    src: "https://pbs.twimg.com/profile_images/1991550537712480256/k5JASM2a_normal.jpg"
+  });
+  const quoteAvatar = new MockImage({
+    alt: "@GPTabby",
+    src: "https://pbs.twimg.com/profile_images/2125164013801578496/XYCTJNQa_normal.jpg"
+  });
+  const quoteImage = new MockImage({
+    alt: "Image",
+    src: "https://pbs.twimg.com/media/HZwZRBDXEAE7FyI?format=jpg&name=small"
+  });
+
+  const quoteFrame = el(
+    "DIV",
+    {
+      role: "link",
+      tabIndex: 0,
+      "data-slot": "embedded-tweet-frame",
+      "data-href": "/GPTabby/status/2133608108073357547"
+    },
+    el("A", { href: "/GPTabby/status/2133608108073357547", tabindex: "-1" }),
+    el(
+      "ARTICLE",
+      {},
+      el(
+        "DIV",
+        { class: "x-middot-group" },
+        el(
+          "DIV",
+          {},
+          el("DIV", { class: "x-avatar" }, quoteAvatar),
+          el(
+            "DIV",
+            {},
+            el("SPAN", {}, el("DIV", { dir: "auto" }, "GPTabby")),
+            el("SPAN", {}, el("SPAN", { dir: "ltr" }, "@GPTabby"))
+          )
+        ),
+        el("SPAN", {}, el("SPAN", {}, "1h"))
+      ),
+      el(
+        "DIV",
+        {},
+        el("SPAN", {}, "À l'origine en anglais et traduit"),
+        el("BUTTON", {}, el("SPAN", {}, "Afficher l'original"))
+      ),
+      el("DIV", { dir: "auto", lang: "en" }, el("SPAN", {}, "MISTRAL IS BACK")),
+      el("A", { "data-engagement-action": "media", href: "/GPTabby/status/2133608108073357547/photo/1" }, quoteImage)
+    )
+  );
+
+  const timeLink = el("A", { id: "_r_dh_-time", href: "/bastiengares/status/2133614263050621083" }, "51 min");
+  const timeWrapper = el("SPAN", {}, timeLink);
+
+  const outerArticle = el(
+    "DIV",
+    {
+      role: "article",
+      "data-href": "/bastiengares/status/2133614263050621083",
+      "aria-labelledby": "_r_dh_-promoted _r_dh_-author _r_dh_-time _r_dh_-text _r_dh_-attachments _r_dh_-counts"
+    },
+    el("A", { "aria-hidden": "true", href: "/bastiengares/status/2133614263050621083", tabindex: "-1" }),
+    el(
+      "ARTICLE",
+      { role: "none" },
+      el(
+        "DIV",
+        { class: "x-middot-group" },
+        el(
+          "DIV",
+          {},
+          el("A", { href: "/bastiengares" }, el("DIV", { class: "x-avatar" }, mainAvatar)),
+          el(
+            "DIV",
+            { id: "_r_dh_-author" },
+            el("SPAN", {}, el("A", { href: "/bastiengares" }, el("DIV", { dir: "auto" }, "Bastien Gares"))),
+            el("SPAN", {}, el("A", { href: "/bastiengares" }, el("SPAN", { dir: "ltr" }, "@bastiengares")))
+          )
+        ),
+        timeWrapper
+      ),
+      el("DIV", { dir: "auto", lang: "fr" }, el("SPAN", { id: "_r_dh_-text" }, el("SPAN", {}, "En résumé… ils sont forts chez Mistral🚀"))),
+      el("DIV", { id: "_r_dh_-attachments" }, quoteFrame)
+    )
+  );
+
+  const post = extractor.extractXPostFromArticle(outerArticle, []);
+  assert.equal(post.authorName, "Bastien Gares");
+  assert.equal(post.authorHandle, "@bastiengares");
+  assert.equal(post.authorAvatarUrl, "https://pbs.twimg.com/profile_images/1991550537712480256/k5JASM2a_normal.jpg");
+  assert.equal(post.content, "En résumé… ils sont forts chez Mistral🚀");
+  assert.equal(post.sourceUrl, "https://x.com/bastiengares/status/2133614263050621083");
+  assert.equal(post.publishedAt, extractor.decodeSnowflakeIsoDate("2133614263050621083"));
+  assert.equal(post.media.length, 0);
+
+  assert.ok(post.relatedPost);
+  assert.equal(post.relatedPost.authorName, "GPTabby");
+  assert.equal(post.relatedPost.authorHandle, "@GPTabby");
+  assert.equal(post.relatedPost.authorAvatarUrl, "https://pbs.twimg.com/profile_images/2125164013801578496/XYCTJNQa_normal.jpg");
+  assert.equal(post.relatedPost.content, "MISTRAL IS BACK");
+  assert.equal(post.relatedPost.sourceUrl, "https://x.com/GPTabby/status/2133608108073357547");
+  assert.equal(post.relatedPost.media.length, 1);
+  assert.equal(post.relatedPost.media[0].url, "https://pbs.twimg.com/media/HZwZRBDXEAE7FyI?format=jpg&name=large");
+
+  assert.equal(extractor.shouldInjectInlineButton(outerArticle), true);
+  const placement = extractor.getInlineButtonPlacement(outerArticle);
+  assert.ok(placement);
+  assert.equal(placement.kind, "meta");
+  assert.equal(placement.target, timeWrapper);
+  assert.equal(placement.after, timeLink);
+
+  // Inner <article role="none"> and nested quote <article> normalize back to outerArticle
+  const innerArticle = outerArticle.querySelector('article[role="none"]');
+  const quoteInnerArticle = quoteFrame.querySelector("article");
+  assert.equal(extractor.normalizeXPostElement(innerArticle), outerArticle);
+  assert.equal(extractor.normalizeXPostElement(quoteInnerArticle), outerArticle);
+});
+
+test("extractXPostFromArticle extracts new X focal status page and ignores embedded reply composer form", () => {
+  const authorAvatar = new MockImage({
+    alt: "@addyosmani",
+    src: "https://pbs.twimg.com/profile_images/2090232066021769216/IwGLjoSy_normal.jpg"
+  });
+  const viewerAvatar = new MockImage({
+    alt: "@viewer",
+    src: "https://pbs.twimg.com/profile_images/999999/viewer_normal.jpg"
+  });
+  const viewsLink = el("A", { href: "/addyosmani/status/2133626124265816114/analytics" }, "4 110", "Vues");
+  const metaRow = el(
+    "DIV",
+    {},
+    el("SPAN", {}, el("A", { href: "/addyosmani/status/2133626124265816114" }, "19:11 · 17 déc. 2026")),
+    el("SPAN", {}, "·"),
+    viewsLink
+  );
+
+  const focalArticle = el(
+    "ARTICLE",
+    {},
+    el(
+      "DIV",
+      {},
+      el("A", { href: "/addyosmani" }, el("DIV", { class: "x-avatar" }, authorAvatar)),
+      el(
+        "DIV",
+        {},
+        el("SPAN", {}, el("A", { href: "/addyosmani" }, el("DIV", { dir: "auto" }, "Addy Osmani"))),
+        el("SPAN", {}, el("A", { href: "/addyosmani" }, el("SPAN", { dir: "ltr" }, "@addyosmani")))
+      )
+    ),
+    el("DIV", { dir: "auto", lang: "en" }, el("SPAN", {}, "The path to an AI-native SDLC")),
+    metaRow,
+    el(
+      "FORM",
+      {},
+      el("A", { href: "/viewer" }, el("DIV", { class: "x-avatar" }, viewerAvatar)),
+      el("DIV", {}, "Répondre à ", el("SPAN", { dir: "ltr" }, "@addyosmani")),
+      el("DIV", { dir: "auto" }, "Draft reply text that must not leak")
+    )
+  );
+
+  const post = extractor.extractXPostFromArticle(focalArticle, []);
+  assert.equal(post.authorName, "Addy Osmani");
+  assert.equal(post.authorHandle, "@addyosmani");
+  assert.equal(post.authorAvatarUrl, "https://pbs.twimg.com/profile_images/2090232066021769216/IwGLjoSy_normal.jpg");
+  assert.equal(post.content, "The path to an AI-native SDLC");
+  assert.equal(post.sourceUrl, "https://x.com/addyosmani/status/2133626124265816114");
+  assert.equal(post.publishedAt, "2026-12-17T18:11:23.538Z");
+
+  const placement = extractor.getInlineButtonPlacement(focalArticle);
+  assert.ok(placement);
+  assert.equal(placement.kind, "views");
+  assert.equal(placement.after, viewsLink);
+});
+
+test("extractXPostFromArticle handles textless new X timeline post and unmounted video thumbnail without data-testid", () => {
+  const thumb = new MockImage({
+    alt: "Miniature de la vidéo",
+    src: "https://pbs.twimg.com/ext_tw_video_thumb/2130593879455862786/pu/img/f11hh1HT3xDEN8s0?format=jpg&name=medium"
+  });
+  const outerArticle = el(
+    "DIV",
+    {
+      role: "article",
+      "data-href": "/demo/status/2133178131863445583",
+      "aria-labelledby": "_r_c9_-author _r_c9_-time _r_c9_-text _r_c9_-attachments"
+    },
+    el(
+      "ARTICLE",
+      { role: "none" },
+      el(
+        "DIV",
+        { id: "_r_c9_-author" },
+        el("DIV", { dir: "auto" }, "Demo Account"),
+        el("SPAN", { dir: "ltr" }, "@demo")
+      ),
+      el("DIV", { id: "_r_c9_-attachments" }, el("DIV", {}, thumb), el("A", { href: "/other/status/100" }, el("DIV", { dir: "auto" }, "Attribution")))
+    )
+  );
+
+  const post = extractor.extractXPostFromArticle(outerArticle, [
+    "https://video.twimg.com/ext_tw_video/2130593879455862786/pu/pl/yPNRiPYb1QVq7OBY.m3u8?tag=12"
+  ]);
+  assert.equal(post.content, "");
+  assert.equal(post.media.length, 1);
+  assert.equal(post.media[0].type, "video");
+  assert.equal(post.media[0].url, "https://video.twimg.com/ext_tw_video/2130593879455862786/pu/pl/yPNRiPYb1QVq7OBY.m3u8?tag=12");
 });

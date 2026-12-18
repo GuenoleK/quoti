@@ -809,11 +809,22 @@ function readMainWorldVideoSnapshot(): {
     return undefined;
   };
 
+  const embeddedQuoteSelector = '[data-slot="embedded-tweet-frame"]';
+
+  const isInsideQuote = (element: Element): boolean =>
+    Boolean(element.closest(`${embeddedQuoteSelector}, [role="link"][tabindex="0"]`));
+
   const findArticleStatusId = (article: HTMLElement): string | undefined => {
+    const dataHref = article.getAttribute("data-href");
+    const dataHrefId = dataHref ? /\/status\/(\d+)/.exec(dataHref)?.[1] : undefined;
+    if (dataHrefId) {
+      return dataHrefId;
+    }
+
     const times = Array.from(article.querySelectorAll<HTMLTimeElement>("time"));
 
     for (const time of times) {
-      if (time.closest('[role="link"][tabindex="0"]')) {
+      if (isInsideQuote(time) || time.closest("form")) {
         continue;
       }
 
@@ -825,7 +836,7 @@ function readMainWorldVideoSnapshot(): {
     }
 
     for (const link of Array.from(article.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]'))) {
-      if (link.closest('[role="link"][tabindex="0"]')) {
+      if (isInsideQuote(link) || link.closest("form")) {
         continue;
       }
 
@@ -839,13 +850,44 @@ function readMainWorldVideoSnapshot(): {
     return undefined;
   };
 
+  const getCanonicalArticles = (): HTMLElement[] => {
+    const seenArticles = new Set<HTMLElement>();
+    const results: HTMLElement[] = [];
+
+    Array.from(document.querySelectorAll<HTMLElement>('[role="article"], article')).forEach((element) => {
+      let current: HTMLElement | null = element;
+
+      while (current) {
+        const quoteFrame: HTMLElement | null = current.closest<HTMLElement>(embeddedQuoteSelector);
+        if (!quoteFrame) {
+          break;
+        }
+        current = quoteFrame.parentElement?.closest<HTMLElement>('[role="article"], article') ?? null;
+      }
+
+      if (current?.tagName === "ARTICLE") {
+        const outerRoleArticle = current.parentElement?.closest<HTMLElement>('[role="article"]');
+        if (outerRoleArticle && !outerRoleArticle.closest(embeddedQuoteSelector)) {
+          current = outerRoleArticle;
+        }
+      }
+
+      if (current && !seenArticles.has(current)) {
+        seenArticles.add(current);
+        results.push(current);
+      }
+    });
+
+    return results;
+  };
+
   try {
     performance.getEntriesByType("resource").forEach((entry) => collectFromString(entry.name, globalUrls));
   } catch {
     // Continue with DOM-attached data.
   }
 
-  Array.from(document.querySelectorAll<HTMLElement>("article"))
+  getCanonicalArticles()
     .slice(0, 40)
     .forEach((article) => {
       const articleStatusId = findArticleStatusId(article);
@@ -853,13 +895,22 @@ function readMainWorldVideoSnapshot(): {
       const articleUrls = new Set<string>();
       inspectReactNode(article, articleUrls, articleSeen, undefined, articleStatusId);
 
+      const rawVideoNodes = Array.from(
+        article.querySelectorAll<HTMLElement>(
+          '[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video, img[src*="_thumb/"]'
+        )
+      ).filter((node) => !node.closest("form"));
       const videoContainers = Array.from(
-        article.querySelectorAll<HTMLElement>('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video')
+        new Set(
+          rawVideoNodes.map((node) =>
+            node.tagName === "IMG" && node.parentElement && node.parentElement !== article ? node.parentElement : node
+          )
+        )
       );
 
       videoContainers.forEach((container) => {
         const posterIdentity = findContainerPosterIdentity(container);
-        const isQuoted = Boolean(container.closest('[role="link"][tabindex="0"]'));
+        const isQuoted = isInsideQuote(container);
         const statusId = isQuoted ? undefined : articleStatusId;
         const containerUrls = new Set<string>();
         const seen = new WeakSet<object>();

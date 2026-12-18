@@ -62,9 +62,12 @@ const blockedReactTraversalKeys = new Set([
   "timeline",
   "conversation"
 ]);
+const embeddedQuoteSelector = '[data-slot="embedded-tweet-frame"]';
+const twitterSnowflakeEpochMs = 1288834974657n;
 const avatarImageSelector =
-  '[data-testid="Tweet-User-Avatar"] img, [data-testid^="UserAvatar-Container"] img, [data-testid="UserAvatar-Container-unknown"] img, img[src*="/profile_images/"], img[srcset*="/profile_images/"]';
-const avatarContainerSelector = '[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-testid="UserAvatar-Container-unknown"]';
+  '[data-testid="Tweet-User-Avatar"] img, [data-testid^="UserAvatar-Container"] img, [data-testid="UserAvatar-Container-unknown"] img, .x-avatar img, img[src*="/profile_images/"], img[srcset*="/profile_images/"]';
+const avatarContainerSelector =
+  '[data-testid="Tweet-User-Avatar"], [data-testid^="UserAvatar-Container"], [data-testid="UserAvatar-Container-unknown"], .x-avatar';
 const defaultContentScriptSettings: ContentScriptSettings = {
   hoverCaptureEnabled: true,
   contextMenuEnabled: true,
@@ -88,6 +91,8 @@ export function initializeXPostExtractor(): void {
 
   document.addEventListener("mouseover", handleMouseOver, true);
   document.addEventListener("contextmenu", handleContextMenu, true);
+  document.addEventListener("pointerdown", handleDocumentPointerDown, true);
+  document.addEventListener("mousedown", handleDocumentPointerDown, true);
   document.addEventListener("click", handleDocumentClick, true);
 
   observer = new MutationObserver(scheduleInlineButtonInjection);
@@ -111,6 +116,8 @@ export function disposeXPostExtractor(): void {
 
   document.removeEventListener("mouseover", handleMouseOver, true);
   document.removeEventListener("contextmenu", handleContextMenu, true);
+  document.removeEventListener("pointerdown", handleDocumentPointerDown, true);
+  document.removeEventListener("mousedown", handleDocumentPointerDown, true);
   document.removeEventListener("click", handleDocumentClick, true);
   try {
     if (typeof chrome !== "undefined") {
@@ -182,6 +189,22 @@ function handleContextMenu(event: MouseEvent): void {
   contextArticle = article;
 }
 
+function handleDocumentPointerDown(event: Event): void {
+  const target = event.target;
+
+  if (!(target instanceof HTMLElement)) {
+    return;
+  }
+
+  const button = target.closest<HTMLButtonElement>(`.${inlineButtonClassName}`);
+
+  if (!button?.dataset.quotiPostId) {
+    return;
+  }
+
+  event.stopPropagation();
+}
+
 function handleDocumentClick(event: MouseEvent): void {
   const target = event.target;
 
@@ -197,6 +220,7 @@ function handleDocumentClick(event: MouseEvent): void {
 
   event.preventDefault();
   event.stopPropagation();
+  event.stopImmediatePropagation();
   void captureInlinePost(button.dataset.quotiPostId);
 }
 
@@ -352,7 +376,10 @@ function shouldInjectInlineButton(article: HTMLElement): boolean {
 
   if (platform.isX) {
     return Boolean(
-      article.querySelector('[data-testid="tweetText"], time, img[src*="/media/"], img[src*="/card_img/"], img[srcset*="/media/"], img[srcset*="/card_img/"], video')
+      article.getAttribute?.("data-href")?.includes("/status/") ||
+        article.querySelector(
+          '[data-testid="tweetText"], time, [id$="-text"], [id$="-time"], a[href*="/status/"], img[src*="/media/"], img[src*="/card_img/"], img[srcset*="/media/"], img[srcset*="/card_img/"], video'
+        )
     );
   }
 
@@ -495,6 +522,34 @@ function getInlineButtonPlacement(article: HTMLElement): InlineButtonPlacement |
     };
   }
 
+  const platform = getCurrentPlatform();
+
+  if (platform.isX) {
+    const primaryAuthorBlock = findPrimaryAuthorBlock(article);
+    const quoteContainer = findQuoteContainer(article, primaryAuthorBlock);
+    const primaryTimeLink = findPrimaryTimeLink(article, quoteContainer);
+    const primaryTimeContainer = primaryTimeLink?.parentElement;
+
+    if (primaryTimeContainer instanceof HTMLElement && primaryTimeLink) {
+      return {
+        after: primaryTimeLink,
+        kind: "meta",
+        target: primaryTimeContainer
+      };
+    }
+
+    const promotedElement = getArticleSlotElement(article, "promoted");
+    const promotedContainer = promotedElement?.parentElement;
+
+    if (promotedContainer instanceof HTMLElement && promotedElement) {
+      return {
+        after: promotedElement,
+        kind: "meta",
+        target: promotedContainer
+      };
+    }
+  }
+
   const time = article.querySelector<HTMLTimeElement>("time");
   const timeLink = time?.closest("a");
   const timeContainer = timeLink?.parentElement;
@@ -507,7 +562,7 @@ function getInlineButtonPlacement(article: HTMLElement): InlineButtonPlacement |
     };
   }
 
-  const sourceLink = findGenericSourceLink(article, getCurrentPlatform().platform);
+  const sourceLink = findGenericSourceLink(article, platform.platform);
   const sourceLinkContainer = sourceLink?.parentElement;
 
   if (sourceLinkContainer instanceof HTMLElement && sourceLink) {
@@ -522,14 +577,20 @@ function getInlineButtonPlacement(article: HTMLElement): InlineButtonPlacement |
 }
 
 function findViewsElement(article: HTMLElement): HTMLElement | null {
-  const candidates = Array.from(article.querySelectorAll<HTMLElement>("span, a, div"));
+  const candidates = Array.from(article.querySelectorAll<HTMLElement>("span, a, div")).filter(
+    (candidate) =>
+      !candidate.classList.contains(inlineButtonClassName) &&
+      !isInsideEmbeddedQuote(candidate, article) &&
+      !isInsideReplyComposer(candidate, article) &&
+      !(typeof candidate.closest === "function" && candidate.closest('[role="group"]'))
+  );
 
   return candidates
     .map((candidate) => ({
       candidate,
       text: normalizeText(candidate.textContent)
     }))
-    .filter(({ candidate, text }) => !candidate.classList.contains(inlineButtonClassName) && isViewsText(text))
+    .filter(({ text }) => isViewsText(text))
     .sort((left, right) => left.text.length - right.text.length)[0]?.candidate ?? null;
 }
 
@@ -538,13 +599,49 @@ function isViewsText(text: string): boolean {
 }
 
 function getPostElements(): HTMLElement[] {
+  if (getCurrentPlatform().isX) {
+    const normalized = Array.from(document.querySelectorAll<HTMLElement>('article, [role="article"]'))
+      .map(normalizeXPostElement)
+      .filter((element): element is HTMLElement => Boolean(element));
+
+    return [...new Set(normalized)];
+  }
+
   return [...new Set(Array.from(document.querySelectorAll<HTMLElement>(postElementSelector)))];
 }
 
 function findClosestPostElement(element: HTMLElement): HTMLElement | null {
   const postElement = element.closest(postElementSelector);
 
-  return postElement instanceof HTMLElement ? postElement : null;
+  if (!(postElement instanceof HTMLElement)) {
+    return null;
+  }
+
+  return getCurrentPlatform().isX ? normalizeXPostElement(postElement) : postElement;
+}
+
+function normalizeXPostElement(element: HTMLElement): HTMLElement | null {
+  let current: HTMLElement | null = element;
+
+  while (current && typeof current.closest === "function") {
+    const quoteFrame: HTMLElement | null = current.closest<HTMLElement>(embeddedQuoteSelector);
+
+    if (!quoteFrame) {
+      break;
+    }
+
+    current = quoteFrame.parentElement?.closest<HTMLElement>('article, [role="article"]') ?? null;
+  }
+
+  if (current?.tagName === "ARTICLE") {
+    const outerRoleArticle = current.parentElement?.closest<HTMLElement>('[role="article"]');
+
+    if (outerRoleArticle && !outerRoleArticle.closest(embeddedQuoteSelector)) {
+      current = outerRoleArticle;
+    }
+  }
+
+  return current;
 }
 
 function getCurrentPlatform(): PlatformConfig {
@@ -640,7 +737,7 @@ function findArticleByStatusId(statusId: string): HTMLElement | null {
     const primaryAuthorBlock = findPrimaryAuthorBlock(article);
     const quoteContainer = findQuoteContainer(article, primaryAuthorBlock);
     const time = findPrimaryTimeElement(article, quoteContainer);
-    const articleStatusId = extractStatusIdFromUrl(readSourceUrl(time));
+    const articleStatusId = extractStatusIdFromUrl(readPrimarySourceUrl(article, time, quoteContainer));
 
     if (articleStatusId === statusId) {
       return article;
@@ -716,7 +813,7 @@ function extractXPostFromArticle(
   const authorHandle = readAuthorHandle(authorBlock);
   const candidateQuoteContainer = findQuoteContainer(article, authorBlock);
   const time = findPrimaryTimeElement(article, candidateQuoteContainer);
-  const sourceUrl = readSourceUrl(time);
+  const sourceUrl = readPrimarySourceUrl(article, time, candidateQuoteContainer);
   const mainStatusId = extractStatusIdFromUrl(sourceUrl);
   const validatedQuoteContainer = validateQuoteContainer(candidateQuoteContainer, mainStatusId);
   const { content, relatedContainer, relatedPost } = readPostContent(
@@ -724,7 +821,8 @@ function extractXPostFromArticle(
     observedVideoUrls,
     validatedQuoteContainer,
     mainStatusId,
-    scopedVideoUrls
+    scopedVideoUrls,
+    authorBlock
   );
   const authorAvatarUrl = readAuthorAvatarUrl(article, authorBlock, authorHandle, relatedContainer);
   const media = readPostMedia(article, observedVideoUrls, relatedContainer, scopedVideoUrls, mainStatusId);
@@ -737,7 +835,7 @@ function extractXPostFromArticle(
     authorAvatarUrl,
     content,
     relatedPost,
-    publishedAt: time?.dateTime,
+    publishedAt: readPublishedAt(time, mainStatusId),
     sourceUrl,
     media,
     capturedAt: new Date().toISOString()
@@ -1320,6 +1418,16 @@ function hasExtractedPostContent(post: ExtractedPost): boolean {
 }
 
 function readAuthorName(authorBlock: HTMLElement | null): string {
+  const autoDirectionBlocks = Array.from(authorBlock?.querySelectorAll<HTMLElement>('div[dir="auto"]') ?? []);
+  const modernName = autoDirectionBlocks
+    .filter((block) => !(typeof block.closest === "function" && block.closest(".x-avatar")))
+    .map((block) => normalizeText(readTweetTextBlockContent(block)))
+    .find((text) => Boolean(text) && !text.startsWith("@") && !isAuthorSeparator(text));
+
+  if (modernName) {
+    return modernName;
+  }
+
   const spans = Array.from(authorBlock?.querySelectorAll("span") ?? []);
   const name = spans
     .map((span) => normalizeText(readTweetTextBlockContent(span)))
@@ -1370,6 +1478,8 @@ function readAuthorAvatarCandidates(
 
   return Array.from(root.querySelectorAll<HTMLImageElement>(avatarImageSelector))
     .filter((image) => !isInsideExcludedContainer(image, excludedContainer))
+    .filter((image) => requireHandleMatch || !isInsideReplyComposer(image, root))
+    .filter((image) => requireHandleMatch || !isInsideEmbeddedQuote(image, root))
     .filter((image) => !requireHandleMatch || readAvatarLinkHandle(image) === expectedHandle)
     .map((image) => ({
       image,
@@ -1412,24 +1522,27 @@ function scoreAuthorAvatarCandidate(image: HTMLImageElement, authorBlock: HTMLEl
 }
 
 function readAvatarLinkHandle(image: HTMLImageElement): string | undefined {
-  const href = image.closest<HTMLAnchorElement>("a[href]")?.getAttribute("href");
+  const href = typeof image.closest === "function" ? image.closest<HTMLAnchorElement>("a[href]")?.getAttribute("href") : undefined;
 
-  if (!href) {
-    return undefined;
-  }
+  if (href) {
+    try {
+      const url = new URL(href, window.location.origin);
+      const handle = url.pathname.split("/").filter(Boolean)[0];
 
-  try {
-    const url = new URL(href, window.location.origin);
-    const handle = url.pathname.split("/").filter(Boolean)[0];
-
-    if (!handle || ["home", "i", "intent", "search", "settings"].includes(handle)) {
-      return undefined;
+      if (handle && !["home", "i", "intent", "search", "settings"].includes(handle)) {
+        return normalizeHandle(handle);
+      }
+    } catch {
+      // Fall through to alt-based handle detection.
     }
-
-    return normalizeHandle(handle);
-  } catch {
-    return undefined;
   }
+
+  const alt = normalizeText(image.alt);
+  if (/^@[A-Za-z0-9_]{1,30}$/.test(alt)) {
+    return normalizeHandle(alt);
+  }
+
+  return undefined;
 }
 
 function normalizeHandle(handle: string | undefined): string | undefined {
@@ -1439,32 +1552,320 @@ function normalizeHandle(handle: string | undefined): string | undefined {
 }
 
 function findPrimaryAuthorBlock(article: HTMLElement): HTMLElement | null {
+  return findAuthorBlockInRoot(article, true);
+}
+
+function findAuthorBlockInRoot(root: HTMLElement, excludeEmbeddedQuotes: boolean): HTMLElement | null {
+  const legacyBlock =
+    Array.from(root.querySelectorAll<HTMLElement>('[data-testid="User-Name"]')).find(
+      (element) =>
+        (!excludeEmbeddedQuotes || (isWithinArticleRoot(element, root) && !isInsideEmbeddedQuote(element, root))) &&
+        !isInsideReplyComposer(element, root)
+    ) ?? null;
+
+  if (legacyBlock) {
+    return legacyBlock;
+  }
+
+  if (excludeEmbeddedQuotes) {
+    const slotAuthor = getArticleSlotElement(root, "author");
+
+    if (slotAuthor) {
+      return slotAuthor;
+    }
+  }
+
+  const handleSpan = Array.from(root.querySelectorAll<HTMLElement>("span")).find((span) => {
+    if (isInsideReplyComposer(span, root)) {
+      return false;
+    }
+
+    if (excludeEmbeddedQuotes && (!isWithinArticleRoot(span, root) || isInsideEmbeddedQuote(span, root))) {
+      return false;
+    }
+
+    if (
+      isClosestWithinRoot(
+        span,
+        excludeEmbeddedQuotes ? '[role="group"], [id$="-text"], [id$="-counts"], [id$="-attachments"]' : '[role="group"], [id$="-text"], [id$="-counts"]',
+        root
+      )
+    ) {
+      return false;
+    }
+
+    if (span.children.length > 0) {
+      return false;
+    }
+
+    const text = normalizeText(span.textContent);
+
+    return /^@[A-Za-z0-9_]{1,30}$/.test(text);
+  });
+
+  if (!handleSpan) {
+    return null;
+  }
+
+  let current = handleSpan.parentElement;
+  let fallbackCandidate: HTMLElement | null = handleSpan.parentElement;
+
+  for (let depth = 0; current && current !== root && depth < 6; depth += 1) {
+    if (
+      current.querySelector?.('.x-avatar, [data-post-avatar], [role="group"], [id$="-text"], [data-slot="embedded-tweet-frame"]') ||
+      current.classList?.contains("x-middot-group")
+    ) {
+      break;
+    }
+
+    fallbackCandidate = current;
+
+    if (current.querySelector?.('div[dir="auto"]')) {
+      return current;
+    }
+
+    current = current.parentElement;
+  }
+
+  return fallbackCandidate;
+}
+
+function findAriaLabelledBySlotId(article: HTMLElement, suffix: string): string | undefined {
+  const labelledBy = article.getAttribute?.("aria-labelledby");
+
+  if (!labelledBy) {
+    return undefined;
+  }
+
+  const targetSuffix = `-${suffix}`;
+
+  return labelledBy
+    .split(/\s+/)
+    .filter(Boolean)
+    .find((token) => token.endsWith(targetSuffix));
+}
+
+function getArticleSlotElement(article: HTMLElement, suffix: string): HTMLElement | null {
+  const slotId = findAriaLabelledBySlotId(article, suffix);
+
+  if (slotId) {
+    const byDocumentId = typeof document !== "undefined" && typeof document.getElementById === "function" ? document.getElementById(slotId) : null;
+
+    if (byDocumentId instanceof HTMLElement && article.contains(byDocumentId)) {
+      return byDocumentId;
+    }
+
+    const byScopedId = article.querySelector<HTMLElement>(`[id="${slotId}"]`);
+
+    if (byScopedId) {
+      return byScopedId;
+    }
+
+    return null;
+  }
+
   return (
-    Array.from(article.querySelectorAll<HTMLElement>('[data-testid="User-Name"]')).find((element) =>
-      isWithinArticleRoot(element, article)
-    ) ?? article.querySelector<HTMLElement>('[data-testid="User-Name"]')
+    Array.from(article.querySelectorAll<HTMLElement>(`[id$="-${suffix}"]`)).find(
+      (element) => isWithinArticleRoot(element, article) && !isInsideEmbeddedQuote(element, article)
+    ) ?? null
   );
 }
 
 function findPrimaryTimeElement(article: HTMLElement, excludedContainer?: HTMLElement | null): HTMLTimeElement | null {
   return (
     Array.from(article.querySelectorAll<HTMLTimeElement>("time")).find(
-      (element) => isWithinArticleRoot(element, article) && !isInsideExcludedContainer(element, excludedContainer)
+      (element) =>
+        isWithinArticleRoot(element, article) &&
+        !isInsideEmbeddedQuote(element, article) &&
+        !isInsideExcludedContainer(element, excludedContainer)
     ) ?? null
   );
 }
 
+function findPrimaryTimeLink(article: HTMLElement, excludedContainer?: HTMLElement | null): HTMLAnchorElement | null {
+  const legacyTimeLink = findPrimaryTimeElement(article, excludedContainer)?.closest<HTMLAnchorElement>("a");
+
+  if (legacyTimeLink) {
+    return legacyTimeLink;
+  }
+
+  const slotTime = getArticleSlotElement(article, "time");
+
+  if (slotTime && !isInsideExcludedContainer(slotTime, excludedContainer)) {
+    const slotLink = slotTime.tagName === "A" ? (slotTime as HTMLAnchorElement) : slotTime.querySelector<HTMLAnchorElement>("a");
+
+    if (slotLink && isCanonicalStatusHref(slotLink.getAttribute("href"))) {
+      return slotLink;
+    }
+  }
+
+  return (
+    Array.from(article.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]')).find(
+      (link) =>
+        isWithinArticleRoot(link, article) &&
+        !isInsideEmbeddedQuote(link, article) &&
+        !isInsideExcludedContainer(link, excludedContainer) &&
+        link.getAttribute("aria-hidden") !== "true" &&
+        isCanonicalStatusHref(link.getAttribute("href")) &&
+        normalizeText(link.textContent).length > 0
+    ) ?? null
+  );
+}
+
+function readPrimarySourceUrl(
+  article: HTMLElement,
+  time: HTMLTimeElement | null,
+  excludedContainer?: HTMLElement | null
+): string | undefined {
+  const legacyTimeUrl = readSourceUrl(time);
+
+  if (legacyTimeUrl) {
+    return legacyTimeUrl;
+  }
+
+  const primaryTimeLink = findPrimaryTimeLink(article, excludedContainer);
+  const primaryTimeUrl = normalizeStatusUrl(primaryTimeLink?.getAttribute("href") ?? null);
+
+  if (primaryTimeUrl) {
+    return primaryTimeUrl;
+  }
+
+  const dataHrefUrl = normalizeStatusUrl(article.getAttribute?.("data-href") ?? null);
+
+  if (dataHrefUrl) {
+    return dataHrefUrl;
+  }
+
+  const fallbackLink = Array.from(article.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]')).find(
+    (link) =>
+      isWithinArticleRoot(link, article) &&
+      !isInsideEmbeddedQuote(link, article) &&
+      !isInsideExcludedContainer(link, excludedContainer) &&
+      isCanonicalStatusHref(link.getAttribute("href"))
+  );
+
+  return normalizeStatusUrl(fallbackLink?.getAttribute("href") ?? null);
+}
+
+function readPublishedAt(time: HTMLTimeElement | null, statusId: string | undefined): string | undefined {
+  if (time?.dateTime) {
+    return time.dateTime;
+  }
+
+  return decodeSnowflakeIsoDate(statusId);
+}
+
+function decodeSnowflakeIsoDate(statusId: string | undefined): string | undefined {
+  if (!statusId || !/^\d+$/.test(statusId)) {
+    return undefined;
+  }
+
+  try {
+    const id = BigInt(statusId);
+
+    if (id <= 4194304n) {
+      return undefined;
+    }
+
+    const timestampMs = Number((id >> 22n) + twitterSnowflakeEpochMs);
+
+    if (!Number.isFinite(timestampMs) || timestampMs < Number(twitterSnowflakeEpochMs)) {
+      return undefined;
+    }
+
+    return new Date(timestampMs).toISOString();
+  } catch {
+    return undefined;
+  }
+}
+
+function isCanonicalStatusHref(href: string | null | undefined): boolean {
+  if (!href) {
+    return false;
+  }
+
+  try {
+    const url = new URL(href, typeof window !== "undefined" ? window.location.origin : "https://x.com");
+
+    return /^\/[^/]+\/status\/\d+\/?$/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isClosestWithinRoot(element: Element, selector: string, root: HTMLElement): boolean {
+  if (typeof element.closest !== "function") {
+    return false;
+  }
+
+  const match = element.closest(selector);
+
+  return Boolean(match && match !== root && root.contains(match));
+}
+
+function isInsideReplyComposer(element: Element, root: HTMLElement): boolean {
+  if (typeof element.closest !== "function") {
+    return false;
+  }
+
+  const form = element.closest("form");
+
+  return Boolean(form && root.contains(form));
+}
+
+function isInsideEmbeddedQuote(element: Element, root: HTMLElement): boolean {
+  if (typeof element.closest !== "function") {
+    return false;
+  }
+
+  const quoteFrame = element.closest(embeddedQuoteSelector);
+
+  return Boolean(quoteFrame && quoteFrame !== root && root.contains(quoteFrame));
+}
+
 function isWithinArticleRoot(element: Element, article: HTMLElement): boolean {
+  if (isInsideReplyComposer(element, article)) {
+    return false;
+  }
+
   if (typeof element.closest !== "function") {
     return true;
   }
 
+  const closestRoleArticle = element.closest('[role="article"]');
+
+  if (closestRoleArticle && closestRoleArticle !== article) {
+    return false;
+  }
+
   const closestArticle = element.closest("article");
 
-  return !closestArticle || closestArticle === article;
+  if (!closestArticle || closestArticle === article) {
+    return true;
+  }
+
+  if (
+    article.getAttribute?.("role") === "article" &&
+    closestArticle.parentElement?.closest('[role="article"]') === article &&
+    !isInsideEmbeddedQuote(closestArticle, article)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function findQuoteContainer(article: HTMLElement, primaryAuthorBlock: HTMLElement | null): HTMLElement | null {
+  const embeddedQuoteFrame = Array.from(article.querySelectorAll<HTMLElement>(embeddedQuoteSelector)).find(
+    (frame) =>
+      !isInsideReplyComposer(frame, article) &&
+      (!primaryAuthorBlock || typeof frame.contains !== "function" || !frame.contains(primaryAuthorBlock))
+  );
+
+  if (embeddedQuoteFrame) {
+    return embeddedQuoteFrame;
+  }
+
   const secondaryAuthorBlocks = Array.from(article.querySelectorAll<HTMLElement>('[data-testid="User-Name"]')).filter(
     (block) =>
       block !== primaryAuthorBlock &&
@@ -1531,6 +1932,12 @@ function validateQuoteContainer(container: HTMLElement | null, mainStatusId: str
 
 function collectContainerStatusIds(container: HTMLElement): string[] {
   const ids = new Set<string>();
+  const dataHrefId = extractStatusIdFromUrl(normalizeStatusUrl(container.getAttribute?.("data-href") ?? null));
+
+  if (dataHrefId) {
+    ids.add(dataHrefId);
+  }
+
   const timeUrl = readSourceUrl(container.querySelector<HTMLTimeElement>("time"));
   const timeId = extractStatusIdFromUrl(timeUrl);
 
@@ -1587,16 +1994,15 @@ function readPostContent(
   observedVideoUrls: string[],
   precomputedRelatedContainer?: HTMLElement | null,
   mainStatusId?: string,
-  scopedVideoUrls?: ScopedVideoUrls
+  scopedVideoUrls?: ScopedVideoUrls,
+  precomputedAuthorBlock?: HTMLElement | null
 ): { content: string; relatedContainer?: HTMLElement | null; relatedPost?: RelatedPost } {
+  const authorBlock = precomputedAuthorBlock !== undefined ? precomputedAuthorBlock : findPrimaryAuthorBlock(article);
   const relatedContainer =
     precomputedRelatedContainer !== undefined
       ? precomputedRelatedContainer
-      : findQuoteContainer(article, findPrimaryAuthorBlock(article));
-  const primaryTextBlock =
-    Array.from(article.querySelectorAll<HTMLElement>('[data-testid="tweetText"]')).find(
-      (block) => isWithinArticleRoot(block, article) && !isInsideExcludedContainer(block, relatedContainer)
-    ) ?? null;
+      : findQuoteContainer(article, authorBlock);
+  const primaryTextBlock = findPrimaryTextBlock(article, authorBlock, relatedContainer);
   const content = primaryTextBlock ? readTweetTextBlockContent(primaryTextBlock) : "";
   const related = relatedContainer
     ? readRelatedPost(article, primaryTextBlock, relatedContainer, observedVideoUrls, mainStatusId, scopedVideoUrls)
@@ -1607,6 +2013,90 @@ function readPostContent(
     relatedContainer: related?.container ?? relatedContainer,
     relatedPost: related?.post
   };
+}
+
+function findPrimaryTextBlock(
+  article: HTMLElement,
+  authorBlock: HTMLElement | null,
+  relatedContainer: HTMLElement | null
+): HTMLElement | null {
+  const legacyTextBlock =
+    Array.from(article.querySelectorAll<HTMLElement>('[data-testid="tweetText"]')).find(
+      (block) =>
+        isWithinArticleRoot(block, article) &&
+        !isInsideEmbeddedQuote(block, article) &&
+        !isInsideExcludedContainer(block, relatedContainer)
+    ) ?? null;
+
+  if (legacyTextBlock) {
+    return legacyTextBlock;
+  }
+
+  const slotText = getArticleSlotElement(article, "text");
+
+  if (slotText && !isInsideExcludedContainer(slotText, relatedContainer)) {
+    return slotText;
+  }
+
+  // Timeline posts declare the `-text` slot ID in aria-labelledby even when textless;
+  // if that slot ID is absent from the DOM, the post has no primary text.
+  if (findAriaLabelledBySlotId(article, "text")) {
+    return null;
+  }
+
+  return findStructuralXTextBlock(article, authorBlock, relatedContainer, true);
+}
+
+function findQuotedTextBlock(relatedContainer: HTMLElement, authorBlock: HTMLElement | null): HTMLElement | null {
+  const legacyTextBlock = relatedContainer.querySelector<HTMLElement>('[data-testid="tweetText"]');
+
+  if (legacyTextBlock) {
+    return legacyTextBlock;
+  }
+
+  return findStructuralXTextBlock(relatedContainer, authorBlock, null, false);
+}
+
+function findStructuralXTextBlock(
+  root: HTMLElement,
+  authorBlock: HTMLElement | null,
+  excludedContainer: HTMLElement | null,
+  excludeEmbeddedQuotes: boolean
+): HTMLElement | null {
+  const candidates = Array.from(root.querySelectorAll<HTMLElement>('div[dir="auto"]')).filter((block) => {
+    if (isInsideReplyComposer(block, root) || isInsideExcludedContainer(block, excludedContainer)) {
+      return false;
+    }
+
+    if (excludeEmbeddedQuotes && (!isWithinArticleRoot(block, root) || isInsideEmbeddedQuote(block, root))) {
+      return false;
+    }
+
+    if (authorBlock && typeof authorBlock.contains === "function" && authorBlock.contains(block)) {
+      return false;
+    }
+
+    if (
+      typeof block.closest === "function" &&
+      isClosestWithinRoot(
+        block,
+        excludeEmbeddedQuotes
+          ? 'a, button, form, [role="group"], [id$="-attachments"], .x-avatar'
+          : 'a, button, form, [role="group"], .x-avatar',
+        root
+      )
+    ) {
+      return false;
+    }
+
+    if (block.querySelector?.(embeddedQuoteSelector)) {
+      return false;
+    }
+
+    return normalizePostContent(readTweetTextBlockContent(block)).length > 0;
+  });
+
+  return candidates.find((block) => Boolean(block.getAttribute?.("lang"))) ?? candidates[0] ?? null;
 }
 
 function readRelatedPost(
@@ -1621,13 +2111,13 @@ function readRelatedPost(
     return undefined;
   }
 
-  const authorBlock = precomputedRelatedContainer.querySelector<HTMLElement>('[data-testid="User-Name"]') ?? null;
+  const authorBlock = findAuthorBlockInRoot(precomputedRelatedContainer, false);
   const authorName = authorBlock ? readAuthorName(authorBlock) : undefined;
   const authorHandle = authorBlock ? readAuthorHandle(authorBlock) : undefined;
   const sourceUrl = readRelatedPostSourceUrl(precomputedRelatedContainer, mainStatusId);
   const relatedStatusId = extractStatusIdFromUrl(sourceUrl);
   const media = readPostMedia(precomputedRelatedContainer, observedVideoUrls, undefined, scopedVideoUrls, relatedStatusId);
-  const relatedTextBlock = precomputedRelatedContainer?.querySelector<HTMLElement>('[data-testid="tweetText"]') ?? null;
+  const relatedTextBlock = findQuotedTextBlock(precomputedRelatedContainer, authorBlock);
   const visibleContent = relatedTextBlock ? readTweetTextBlockContent(relatedTextBlock) : "";
   const content = visibleContent ? readBestRelatedPostContent(visibleContent, precomputedRelatedContainer) : "";
 
@@ -1899,6 +2389,12 @@ function readTweetTextBlockContent(block: HTMLElement): string {
 }
 
 function readRelatedPostSourceUrl(relatedContainer: HTMLElement, mainStatusId?: string): string | undefined {
+  const dataHrefUrl = normalizeStatusUrl(relatedContainer.getAttribute?.("data-href") ?? null);
+
+  if (dataHrefUrl && isOlderSnowflakeId(extractStatusIdFromUrl(dataHrefUrl), mainStatusId)) {
+    return dataHrefUrl;
+  }
+
   const timeUrl = readSourceUrl(relatedContainer.querySelector<HTMLTimeElement>("time"));
 
   if (timeUrl && isOlderSnowflakeId(extractStatusIdFromUrl(timeUrl), mainStatusId)) {
@@ -2075,10 +2571,11 @@ function readPostVideos(
   );
 
   videos.forEach((video) => {
-    const container =
+    const legacyContainer =
       typeof video.closest === "function"
         ? video.closest<HTMLElement>('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"]')
         : null;
+    const container = legacyContainer ?? (video.parentElement && video.parentElement !== root ? video.parentElement : null);
 
     if (container) {
       handledContainers.add(container);
@@ -2136,6 +2633,45 @@ function readPostVideos(
       posterUrl,
       variants: videoUrls,
       alt: normalizeText(container.getAttribute?.("aria-label")) || undefined
+    });
+  });
+
+  const handledPosterIdentities = new Set(
+    results.map((video) => getTwitterImageIdentity(video.posterUrl)).filter((identity): identity is string => Boolean(identity))
+  );
+  const unmountedThumbImages = Array.from(root.querySelectorAll<HTMLImageElement>('img[src*="_thumb/"], img[srcset*="_thumb/"]')).filter(
+    (image) => !isExcludedElement(image, root, excludedContainer)
+  );
+
+  unmountedThumbImages.forEach((image) => {
+    const posterUrl = normalizeImageUrl(readImageSourceUrl(image) ?? "");
+    const posterIdentity = getTwitterImageIdentity(posterUrl ?? undefined);
+
+    if (!posterUrl || (posterIdentity && handledPosterIdentities.has(posterIdentity))) {
+      return;
+    }
+
+    const container = image.parentElement && image.parentElement !== root ? image.parentElement : image;
+    const containerVideoUrls = readArticleAttachedVideoUrls(container, excludedContainer);
+    const scopedDirectUrls = getScopedVideoUrlsForMedia(posterUrl, statusId, scopedVideoUrls);
+    const videoUrls = resolveScopedVideoUrls([], posterUrl, containerVideoUrls, observedVideoUrls, scopedDirectUrls);
+    const url = videoUrls[0];
+    const key = url ?? posterUrl;
+
+    if (!key || videoKeys.has(key)) {
+      return;
+    }
+
+    videoKeys.add(key);
+    if (posterIdentity) {
+      handledPosterIdentities.add(posterIdentity);
+    }
+    results.push({
+      type: "video",
+      url,
+      posterUrl,
+      variants: videoUrls,
+      alt: normalizeText(image.alt) || undefined
     });
   });
 
@@ -2278,11 +2814,13 @@ function readPostReactImageCandidates(root: HTMLElement, excludedContainer?: HTM
 }
 
 function isExcludedElement(element: Element, root: HTMLElement, excludedContainer?: HTMLElement | null): boolean {
-  if (isInsideExcludedContainer(element, excludedContainer)) {
+  if (isInsideExcludedContainer(element, excludedContainer) || isInsideReplyComposer(element, root)) {
     return true;
   }
 
-  if (root.tagName === "ARTICLE" && !isWithinArticleRoot(element, root)) {
+  const isTopLevelPostRoot = root.tagName === "ARTICLE" || root.getAttribute?.("role") === "article";
+
+  if (isTopLevelPostRoot && (!isWithinArticleRoot(element, root) || isInsideEmbeddedQuote(element, root))) {
     return true;
   }
 
@@ -2419,11 +2957,12 @@ function resolveScopedVideoUrls(
 function readArticleAttachedVideoUrls(root: HTMLElement, excludedContainer?: HTMLElement | null): string[] {
   const urls = new Set<string>();
   const seen = new WeakSet<object>();
-  const videoContainers = root.matches?.('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video')
+  const legacyContainers = root.matches?.('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video')
     ? [root]
     : Array.from(
         root.querySelectorAll<HTMLElement>('[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-testid="previewInterstitial"], video')
       ).filter((element) => !isExcludedElement(element, root, excludedContainer));
+  const videoContainers = legacyContainers.length > 0 ? legacyContainers : [root];
   const nodes = videoContainers
     .flatMap((container) => [container, ...Array.from(container.querySelectorAll<HTMLElement>("*"))].slice(0, 60))
     .filter((element) => !isExcludedElement(element, root, excludedContainer))
